@@ -1,3 +1,6 @@
 __pycache__/
 *.pyc
 build/
+
+# Ignore local git worktrees
+.worktrees/

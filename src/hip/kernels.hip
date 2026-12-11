@@ -37,13 +37,17 @@ __device__ __forceinline__ float Bf2F(std::uint16_t b) {
 
 // Q8_0 block value: fp32(d) * qs[i], the same decode formula as
 // gufo::quant::DequantizeQ8_0 and gufo::hip::DecodeQuantSub16's Q8_0 branch.
-// `row` points at a packed embedding/weight row; `idx` is the logical K.
+// The scale d is an fp16 (GGML block_q8_0); reading its bits as bf16
+// collapses every scale toward zero, nulls every linear output, and leaves
+// the residual stream equal to the embedding rows, so every input served
+// the same vector. `row` points at a packed embedding/weight row; `idx` is
+// the logical K.
 __device__ __forceinline__ float Q8Dequant(const std::uint8_t* row, int idx) {
   const std::uint8_t* blk = row + (idx >> 5) * 34;
   std::uint16_t d_bits = 0;
-  __builtin_memcpy(&d_bits, blk, 2);  // packed rows are not 2-byte aligned
+  __builtin_memcpy(&d_bits, blk, 2);
   const std::int8_t q = static_cast<std::int8_t>(blk[2 + (idx & 31)]);
-  return Bf2F(d_bits) * static_cast<float>(q);
+  return __half2float(__ushort_as_half(d_bits)) * static_cast<float>(q);
 }
 
 // Fixed-order sum over a 256-thread block (8 waves): xor butterfly in each

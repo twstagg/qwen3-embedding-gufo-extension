@@ -651,7 +651,9 @@ inline void Gemm(const uint16_t* w, const uint16_t* x, float* y, int tokens,
 // the only numerical difference to the BF16 path is the weight values
 // themselves: fp32(d) * qs rounded to bf16 on stage-in, the same decode
 // formula as gufo::quant::DequantizeQ8_0 and gufo::hip::DecodeQuantSub16's
-// Q8_0 branch (scale times int8 code, no offset). The packed weights stay
+// Q8_0 branch (scale times int8 code, no offset). The scale d is an fp16
+// (GGML block_q8_0); decoding it as bf16 collapses every scale toward zero
+// and nulls the whole forward. The packed weights stay
 // resident; nothing is expanded to BF16.
 //
 // One thread owns exactly one 34-byte block per K stage: a stage covers 64 K
@@ -708,7 +710,7 @@ __launch_bounds__(WF * WT * 32) __global__ void Gemm2KernelQ8(
   do {                                                                      \
     const uint16_t d_bits = static_cast<uint16_t>(qb_raw[0] |               \
                                                   (qb_raw[1] << 8));        \
-    const float d = BfToF(d_bits);                                          \
+    const float d = __half2float(__ushort_as_half(d_bits));                 \
     _Pragma("unroll") for (int i = 0; i < 32; ++i) {                       \
       const float wv = d * static_cast<float>(                             \
                                  static_cast<int8_t>(qb_raw[2 + i]));       \

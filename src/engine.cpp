@@ -10,8 +10,12 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <gufo/ext/gguf_reader.hpp>
 #include <gufo/ext/safetensors.hpp>
 #include <stdexcept>
+#include <string>
+#include <system_error>
+#include <vector>
 
 #include "src/hip/kernels.hpp"
 #include "src/q8.hpp"
@@ -186,6 +190,8 @@ struct Engine::Impl {
   }
 
   void LoadWeights(const std::string& dir);
+  void LoadSafetensorsBf16(const std::string& dir);
+  void LoadGguf(const std::string& path);
   void Upload(DevBuf<std::uint16_t>& dst, std::size_t offset_elems,
               const char* src, std::size_t elems);
   // rows x cols matrix into dst at row `row0`, row pitch ld (elements).
@@ -228,6 +234,43 @@ void Engine::Impl::UploadRowsQ8(DevBuf<std::uint8_t>& dst, std::size_t row0,
 }
 
 void Engine::Impl::LoadWeights(const std::string& dir) {
+  if (std::filesystem::exists(dir + "/model.safetensors")) {
+    LoadSafetensorsBf16(dir);
+  } else {
+    std::error_code ec;
+    std::filesystem::directory_iterator it(dir, ec);
+    if (ec)
+      throw std::runtime_error("cannot list " + dir + ": " + ec.message());
+    std::vector<std::string> ggufs;
+    for (const auto& e : it) {
+      if (e.is_regular_file() && e.path().extension() == ".gguf")
+        ggufs.push_back(e.path().string());
+    }
+    if (ggufs.empty())
+      throw std::runtime_error("no weights in " + dir +
+                               " (want model.safetensors or one .gguf file)");
+    if (ggufs.size() > 1) {
+      std::string msg = "ambiguous weights in " + dir + ":";
+      for (const auto& g : ggufs)
+        msg += " " + g;
+      throw std::runtime_error(msg + " (keep one .gguf file)");
+    }
+    LoadGguf(ggufs[0]);
+  }
+  std::vector<float> inv(static_cast<std::size_t>(cfg.head_dim / 2));
+  for (int i = 0; i < cfg.head_dim / 2; ++i) {
+    inv[static_cast<std::size_t>(i)] = static_cast<float>(std::pow(
+        cfg.rope_theta, -(2.0 * i) / static_cast<double>(cfg.head_dim)));
+  }
+  inv_freq.Alloc(inv.size());
+  QEM_HIP(
+      hipMemcpy(inv_freq.p, inv.data(), inv.size() * 4, hipMemcpyHostToDevice));
+}
+
+// The official BF16 checkpoint (model.safetensors): every weight dense BF16.
+// Q8_0 weights never load from here; they arrive through the official .gguf
+// artifact (LoadGguf). Anything else is rejected, never converted.
+void Engine::Impl::LoadSafetensorsBf16(const std::string& dir) {
   const std::string path = dir + "/model.safetensors";
   std::ifstream f(path, std::ios::binary);
   if (!f)
@@ -280,25 +323,12 @@ void Engine::Impl::LoadWeights(const std::string& dir) {
       throw std::runtime_error("missing tensor " + name);
     if (it->second.dtype != safetensors::Dtype::kBF16 ||
         it->second.shape != shape)
-      throw std::runtime_error("unexpected dtype or shape for " + name);
+      throw std::runtime_error(
+          "tensor " + name +
+          " is not BF16 with the expected shape: Q8_0 weights load from "
+          "the official .gguf artifact, not model.safetensors");
     const auto [p, n] = raw_bytes(name);
     *elems = n / 2;
-    return p;
-  };
-  auto read_q8 = [&](const std::string& name, std::uint64_t rows,
-                      std::uint64_t cols,
-                      std::size_t* nbytes) -> const char* {
-    auto it = tensors.find(name);
-    if (it == tensors.end())
-      throw std::runtime_error("missing tensor " + name);
-    if (it->second.dtype != safetensors::Dtype::kU8 ||
-        !q8::IsPackedShape(it->second.shape, rows, cols))
-      throw std::runtime_error("unexpected dtype or shape for " + name +
-                               " (want U8-packed Q8_0)");
-    const auto [p, n] = raw_bytes(name);
-    if (n != rows * q8::PackedRowBytes(cols))
-      throw std::runtime_error("byte count mismatch for " + name);
-    *nbytes = static_cast<std::size_t>(n);
     return p;
   };
   auto put = [&](DevBuf<std::uint16_t>& dst, const std::string& name,
@@ -309,50 +339,13 @@ void Engine::Impl::LoadWeights(const std::string& dir) {
     device_bytes += e * 2;
     Upload(dst, 0, p, e);
   };
-  auto put_q8 = [&](DevBuf<std::uint8_t>& dst, const std::string& name,
-                     std::uint64_t rows, std::uint64_t cols) {
-    std::size_t n = 0;
-    const char* p = read_q8(name, rows, cols, &n);
-    dst.Alloc(n);
-    device_bytes += n;
-    QEM_HIP(hipMemcpy(dst.p, p, n, hipMemcpyHostToDevice));
-  };
   const std::uint64_t H = cfg.hidden, I = cfg.inter,
                       QW = static_cast<std::uint64_t>(cfg.heads) * cfg.head_dim,
                       KW = static_cast<std::uint64_t>(cfg.kv_heads) *
                            cfg.head_dim;
-  // A linear's kind: BF16 dense or Q8-packed (U8, block_q8_0 rows). Anything
-  // else is rejected here with the expected layouts named.
-  enum class Kind { kBf16, kQ8 };
-  auto kind_of = [&](const std::string& name, std::uint64_t rows,
-                      std::uint64_t cols) -> Kind {
-    auto it = tensors.find(name);
-    if (it == tensors.end())
-      throw std::runtime_error("missing tensor " + name);
-    if (it->second.dtype == safetensors::Dtype::kBF16 &&
-        it->second.shape == std::vector<std::uint64_t>{rows, cols})
-      return Kind::kBf16;
-    if (it->second.dtype == safetensors::Dtype::kU8 &&
-        q8::IsPackedShape(it->second.shape, rows, cols))
-      return Kind::kQ8;
-    throw std::runtime_error(
-        "tensor " + name +
-        " is neither BF16 [rows, cols] nor U8-packed Q8_0 [rows, "
-        "cols/32*34]");
-  };
-  auto require_kind = [&](const std::string& name, std::uint64_t rows,
-                           std::uint64_t cols, Kind want) {
-    if (kind_of(name, rows, cols) != want)
-      throw std::runtime_error(
-          "mixed BF16/Q8_0 linear weights (tensor " + name +
-          "): a checkpoint is either all BF16 or all Q8_0");
-  };
-  // The seven linears are unanimous: all BF16 (the official checkpoint, the
-  // legacy path) or all Q8-packed (decoded in-kernel, resident). Mixed
-  // checkpoints are rejected rather than half-served.
-  const bool q8_mode =
-      kind_of("layers.0.self_attn.q_proj.weight", QW, H) == Kind::kQ8;
-  wfmt_ = q8_mode ? WeightFormat::kQ8 : WeightFormat::kBf16;
+  // Every linear is dense BF16 here (the official checkpoint). Anything else
+  // loads from the official .gguf artifact, never from this file.
+  wfmt_ = WeightFormat::kBf16;
   rb_h_ = q8::PackedRowBytes(H);
   rb_qw_ = q8::PackedRowBytes(QW);
   rb_i_ = q8::PackedRowBytes(I);
@@ -361,26 +354,11 @@ void Engine::Impl::LoadWeights(const std::string& dir) {
   // The forward was copied from the reranker, but the names must match the
   // embedding checkpoint or every load fails with "missing tensor
   // model.embed_tokens.weight".
-  const Kind want = q8_mode ? Kind::kQ8 : Kind::kBf16;
   {
     const std::string name = "embed_tokens.weight";
     const std::uint64_t V = static_cast<std::uint64_t>(cfg.vocab);
-    auto it = tensors.find(name);
-    if (it == tensors.end())
-      throw std::runtime_error("missing tensor " + name);
-    if (it->second.dtype == safetensors::Dtype::kBF16 &&
-        it->second.shape == std::vector<std::uint64_t>{V, H}) {
-      put(embed, name, {V, H});
-      embed_q8_ = false;
-    } else if (it->second.dtype == safetensors::Dtype::kU8 &&
-               q8::IsPackedShape(it->second.shape, V, H)) {
-      put_q8(q_embed, name, V, H);
-      embed_q8_ = true;
-    } else {
-      throw std::runtime_error(
-          "tensor " + name +
-          " is neither BF16 [vocab, hidden] nor U8-packed Q8_0");
-    }
+    put(embed, name, {V, H});
+    embed_q8_ = false;
   }
   put(final_norm, "norm.weight", {H});
   layers.resize(static_cast<std::size_t>(cfg.layers));
@@ -393,14 +371,7 @@ void Engine::Impl::LoadWeights(const std::string& dir) {
         {static_cast<std::uint64_t>(cfg.head_dim)});
     put(w.k_norm, p + "self_attn.k_norm.weight",
         {static_cast<std::uint64_t>(cfg.head_dim)});
-    require_kind(p + "self_attn.q_proj.weight", QW, H, want);
-    require_kind(p + "self_attn.k_proj.weight", KW, H, want);
-    require_kind(p + "self_attn.v_proj.weight", KW, H, want);
-    require_kind(p + "self_attn.o_proj.weight", H, QW, want);
-    require_kind(p + "mlp.gate_proj.weight", I, H, want);
-    require_kind(p + "mlp.up_proj.weight", I, H, want);
-    require_kind(p + "mlp.down_proj.weight", H, I, want);
-    if (!q8_mode) {
+    {
       std::size_t e = 0;
       // Linear weights are repacked with row pitch k + 64 (same bytes per
       // row, padding never read).
@@ -434,35 +405,229 @@ void Engine::Impl::LoadWeights(const std::string& dir) {
       UploadRows(w.wgu, 0, kLdH, g, I, H);
       const char* u = read_bf16(p + "mlp.up_proj.weight", {I, H}, &e);
       UploadRows(w.wgu, I, kLdH, u, I, H);
+    }
+  }
+}
+
+// The official GGUF artifact (Qwen/Qwen3-Embedding-0.6B-GGUF): linears are
+// unanimously F16 or Q8_0, the embedding is F16 or Q8_0, norms are F32.
+// GGUF stores 2-D weights as dims [K, N] with K fastest, which is the same
+// row-major [N, K] byte layout the device uploads expect, so packed Q8_0
+// rows and dense rows upload without transposing. F16 weights and F32 norms
+// are converted to the device's BF16 on the host at load. A mixed or
+// unknown precision set is a hard error, never a silent conversion.
+void Engine::Impl::LoadGguf(const std::string& path) {
+  std::string why;
+  auto reader = gufo::core::GgufReader::OpenFile(path, &why);
+  if (!reader)
+    throw std::runtime_error("cannot read GGUF " + path + ": " + why);
+  if (reader->GetMappedRegions().empty())
+    throw std::runtime_error("GGUF " + path + " exposes no mapped payload");
+  using gufo::core::GgmlType;
+  using gufo::core::GgufTensorInfo;
+  const std::uint64_t H = cfg.hidden, I = cfg.inter,
+                      QW = static_cast<std::uint64_t>(cfg.heads) * cfg.head_dim,
+                      KW = static_cast<std::uint64_t>(cfg.kv_heads) *
+                           cfg.head_dim,
+                      V = static_cast<std::uint64_t>(cfg.vocab);
+  // Converted BF16 staging: Upload/UploadRows copy synchronously, so one
+  // buffer serves every tensor in turn.
+  std::vector<std::uint16_t> conv;
+  auto find = [&](const std::string& name) -> const GgufTensorInfo* {
+    const GgufTensorInfo* t = reader->FindTensor(name);
+    if (t == nullptr)
+      throw std::runtime_error("missing tensor " + name + " in " + path);
+    if (!t->sized)
+      throw std::runtime_error("tensor " + name +
+                               " has unsupported GGUF storage in " + path);
+    return t;
+  };
+  enum class Lin { kF16, kQ8 };
+  // Validates one linear's type, shape and byte count; throws otherwise.
+  auto lin_type = [&](const std::string& name, std::uint64_t k,
+                       std::uint64_t n) -> Lin {
+    const GgufTensorInfo* t = find(name);
+    if (t->dimensions != std::vector<std::uint64_t>{k, n})
+      throw std::runtime_error("unexpected shape for tensor " + name +
+                               " in " + path);
+    if (t->type == GgmlType::kQ8_0) {
+      if (k % q8::kBlockElems != 0 ||
+          t->size_bytes != n * q8::PackedRowBytes(k))
+        throw std::runtime_error("byte count mismatch for tensor " + name +
+                                 " in " + path);
+      return Lin::kQ8;
+    }
+    if (t->type == GgmlType::kF16) {
+      if (t->size_bytes != n * k * 2)
+        throw std::runtime_error("byte count mismatch for tensor " + name +
+                                 " in " + path);
+      return Lin::kF16;
+    }
+    throw std::runtime_error(
+        "tensor " + name + " is GGUF " +
+        std::string(gufo::core::ToString(t->type)) + " in " + path +
+        " (want F16 or Q8_0)");
+  };
+  // (k, n) per role: GGUF dims are [K, N].
+  const std::uint64_t ks[7] = {H, H, H, QW, H, H, I};
+  const std::uint64_t ns[7] = {QW, KW, KW, H, I, I, H};
+  const char* const gguf_roles[7] = {"attn_q",      "attn_k",  "attn_v",
+                                     "attn_output", "ffn_gate", "ffn_up",
+                                     "ffn_down"};
+  // Probe every linear first, so a mixed or unknown file fails before any
+  // upload. The seven linears are unanimous: all F16 or all Q8_0.
+  std::vector<Lin> kinds;
+  kinds.reserve(static_cast<std::size_t>(7 * cfg.layers));
+  bool any_q8 = false, any_f16 = false;
+  for (int l = 0; l < cfg.layers; ++l) {
+    for (int r = 0; r < 7; ++r) {
+      const std::string name =
+          "blk." + std::to_string(l) + "." + gguf_roles[r] + ".weight";
+      const Lin t = lin_type(name, ks[static_cast<std::size_t>(r)],
+                             ns[static_cast<std::size_t>(r)]);
+      kinds.push_back(t);
+      any_q8 = any_q8 || t == Lin::kQ8;
+      any_f16 = any_f16 || t == Lin::kF16;
+    }
+  }
+  if (any_q8 && any_f16)
+    throw std::runtime_error("mixed F16/Q8_0 linear weights in " + path +
+                             ": a GGUF checkpoint is either all F16 or all "
+                             "Q8_0");
+  const bool q8_mode = any_q8;
+  wfmt_ = q8_mode ? WeightFormat::kQ8 : WeightFormat::kBf16;
+  rb_h_ = q8::PackedRowBytes(H);
+  rb_qw_ = q8::PackedRowBytes(QW);
+  rb_i_ = q8::PackedRowBytes(I);
+  auto put_q8 = [&](DevBuf<std::uint8_t>& dst, const char* p,
+                     std::size_t n) {
+    dst.Alloc(n);
+    device_bytes += n;
+    QEM_HIP(hipMemcpy(dst.p, p, n, hipMemcpyHostToDevice));
+  };
+  auto put_conv = [&](DevBuf<std::uint16_t>& dst, const char* p,
+                       std::size_t elems) {
+    dst.Alloc(elems);
+    device_bytes += elems * 2;
+    Upload(dst, 0, p, elems);
+  };
+  // F16 weights arrive GGUF-native [K, N]; convert to BF16 row-major [N, K]
+  // (same offsets: dim0 fastest matches row-major).
+  auto read_f16 = [&](const std::string& name, std::uint64_t k,
+                       std::uint64_t n) -> const char* {
+    const GgufTensorInfo* t = find(name);
+    const auto* src = static_cast<const std::uint16_t*>(t->data);
+    conv.resize(n * k);
+    for (std::uint64_t i = 0; i < n * k; ++i)
+      conv[static_cast<std::size_t>(i)] =
+          q8::F32ToBf16Bits(q8::Fp16BitsToFp32(src[i]));
+    return reinterpret_cast<const char*>(conv.data());
+  };
+  // Norms are F32 in the official artifacts; the device holds BF16.
+  auto read_norm = [&](const std::string& name,
+                        std::uint64_t d) -> const char* {
+    const GgufTensorInfo* t = find(name);
+    if (t->dimensions != std::vector<std::uint64_t>{d} ||
+        t->type != GgmlType::kF32 || t->size_bytes != d * 4)
+      throw std::runtime_error("tensor " + name + " is not F32 [d] in " +
+                               path);
+    const auto* src = static_cast<const float*>(t->data);
+    conv.resize(d);
+    for (std::uint64_t i = 0; i < d; ++i)
+      conv[static_cast<std::size_t>(i)] = q8::F32ToBf16Bits(src[i]);
+    return reinterpret_cast<const char*>(conv.data());
+  };
+  {
+    const GgufTensorInfo* t = find("token_embd.weight");
+    if (t->dimensions != std::vector<std::uint64_t>{H, V})
+      throw std::runtime_error(
+          "unexpected shape for tensor token_embd.weight in " + path);
+    if (t->type == GgmlType::kQ8_0) {
+      if (t->size_bytes != V * q8::PackedRowBytes(H))
+        throw std::runtime_error(
+            "byte count mismatch for tensor token_embd.weight in " + path);
+      put_q8(q_embed, static_cast<const char*>(t->data), t->size_bytes);
+      embed_q8_ = true;
+    } else if (t->type == GgmlType::kF16) {
+      if (t->size_bytes != V * H * 2)
+        throw std::runtime_error(
+            "byte count mismatch for tensor token_embd.weight in " + path);
+      put_conv(embed, read_f16("token_embd.weight", H, V), V * H);
+      embed_q8_ = false;
+    } else {
+      throw std::runtime_error(
+          "tensor token_embd.weight is GGUF " +
+          std::string(gufo::core::ToString(t->type)) + " in " + path +
+          " (want F16 or Q8_0)");
+    }
+  }
+  put_conv(final_norm, read_norm("output_norm.weight", H), H);
+  layers.resize(static_cast<std::size_t>(cfg.layers));
+  for (int l = 0; l < cfg.layers; ++l) {
+    const std::string b = "blk." + std::to_string(l) + ".";
+    LayerW& w = layers[static_cast<std::size_t>(l)];
+    put_conv(w.in_norm, read_norm(b + "attn_norm.weight", H), H);
+    put_conv(w.post_norm, read_norm(b + "ffn_norm.weight", H), H);
+    put_conv(w.q_norm,
+              read_norm(b + "attn_q_norm.weight",
+                         static_cast<std::uint64_t>(cfg.head_dim)),
+              static_cast<std::uint64_t>(cfg.head_dim));
+    put_conv(w.k_norm,
+              read_norm(b + "attn_k_norm.weight",
+                         static_cast<std::uint64_t>(cfg.head_dim)),
+              static_cast<std::uint64_t>(cfg.head_dim));
+    const std::string qn = b + "attn_q.weight";
+    const std::string kn = b + "attn_k.weight";
+    const std::string vn = b + "attn_v.weight";
+    const std::string on = b + "attn_output.weight";
+    const std::string gn = b + "ffn_gate.weight";
+    const std::string un = b + "ffn_up.weight";
+    const std::string dn = b + "ffn_down.weight";
+    if (!q8_mode) {
+      // Same pitched/fused BF16 layout as the safetensors path: the GGUF
+      // F16 bytes only differ in how they arrived.
+      auto put_pitched = [&](DevBuf<std::uint16_t>& dst, const char* src,
+                              std::uint64_t rows, std::uint64_t cols,
+                              std::size_t ld) {
+        dst.Alloc(rows * ld);
+        QEM_HIP(hipMemset(dst.p, 0, rows * ld * 2));
+        device_bytes += rows * ld * 2;
+        UploadRows(dst, 0, ld, src, rows, cols);
+      };
+      put_pitched(w.wo, read_f16(on, QW, H), H, QW, kLdQ);
+      put_pitched(w.wdown, read_f16(dn, I, H), H, I, kLdI);
+      w.wqkv.Alloc((QW + 2 * KW) * kLdH);
+      w.wgu.Alloc(2 * I * kLdH);
+      QEM_HIP(hipMemset(w.wqkv.p, 0, (QW + 2 * KW) * kLdH * 2));
+      QEM_HIP(hipMemset(w.wgu.p, 0, 2 * I * kLdH * 2));
+      device_bytes += (QW + 2 * KW) * kLdH * 2 + 2 * I * kLdH * 2;
+      UploadRows(w.wqkv, 0, kLdH, read_f16(qn, H, QW), QW, H);
+      UploadRows(w.wqkv, QW, kLdH, read_f16(kn, H, KW), KW, H);
+      UploadRows(w.wqkv, QW + KW, kLdH, read_f16(vn, H, KW), KW, H);
+      UploadRows(w.wgu, 0, kLdH, read_f16(gn, H, I), I, H);
+      UploadRows(w.wgu, I, kLdH, read_f16(un, H, I), I, H);
       continue;
     }
     // Q8-packed linears: the fused buffers hold packed block_q8_0 rows
     // (H-packed wide), uploaded as byte rows with no pitch or padding.
-    put_q8(w.q_wo, p + "self_attn.o_proj.weight", H, QW);
-    put_q8(w.q_wdown, p + "mlp.down_proj.weight", H, I);
+    const GgufTensorInfo* to = find(on);
+    const GgufTensorInfo* td = find(dn);
+    put_q8(w.q_wo, static_cast<const char*>(to->data), to->size_bytes);
+    put_q8(w.q_wdown, static_cast<const char*>(td->data), td->size_bytes);
     w.q_wqkv.Alloc((QW + 2 * KW) * rb_h_);
     w.q_wgu.Alloc(2 * I * rb_h_);
     device_bytes += (QW + 2 * KW) * rb_h_ + 2 * I * rb_h_;
-    std::size_t nq = 0;
-    const char* q = read_q8(p + "self_attn.q_proj.weight", QW, H, &nq);
+    const char* q = static_cast<const char*>(find(qn)->data);
     UploadRowsQ8(w.q_wqkv, 0, rb_h_, q, QW, rb_h_);
-    const char* kk = read_q8(p + "self_attn.k_proj.weight", KW, H, &nq);
+    const char* kk = static_cast<const char*>(find(kn)->data);
     UploadRowsQ8(w.q_wqkv, QW, rb_h_, kk, KW, rb_h_);
-    const char* vv = read_q8(p + "self_attn.v_proj.weight", KW, H, &nq);
+    const char* vv = static_cast<const char*>(find(vn)->data);
     UploadRowsQ8(w.q_wqkv, QW + KW, rb_h_, vv, KW, rb_h_);
-    const char* g = read_q8(p + "mlp.gate_proj.weight", I, H, &nq);
+    const char* g = static_cast<const char*>(find(gn)->data);
     UploadRowsQ8(w.q_wgu, 0, rb_h_, g, I, rb_h_);
-    const char* u = read_q8(p + "mlp.up_proj.weight", I, H, &nq);
+    const char* u = static_cast<const char*>(find(un)->data);
     UploadRowsQ8(w.q_wgu, I, rb_h_, u, I, rb_h_);
   }
-  std::vector<float> inv(static_cast<std::size_t>(cfg.head_dim / 2));
-  for (int i = 0; i < cfg.head_dim / 2; ++i) {
-    inv[static_cast<std::size_t>(i)] = static_cast<float>(std::pow(
-        cfg.rope_theta, -(2.0 * i) / static_cast<double>(cfg.head_dim)));
-  }
-  inv_freq.Alloc(inv.size());
-  QEM_HIP(
-      hipMemcpy(inv_freq.p, inv.data(), inv.size() * 4, hipMemcpyHostToDevice));
 }
 
 void Engine::Impl::Capacity(int T, int P, const k::AttnPlan& full,

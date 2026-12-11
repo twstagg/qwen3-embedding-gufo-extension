@@ -17,7 +17,9 @@ gufo_extension_target(
 
 # The engine, runner and provider registration (HIP-gated; the forward
 # follows the Qwen3-Reranker structure with last-token pooling and L2
-# normalisation).
+# normalisation). Links gufo_ext_core for the GGUF reader implementation
+# (gufo/ext/gguf_reader.hpp); the reader enumerates the official artifact's
+# tensors and hands their mapped bytes to the device uploads.
 gufo_extension_target(
   NAME gufo_qwen3_embedding_hip
   SOURCES
@@ -27,6 +29,7 @@ gufo_extension_target(
   LINK_LIBRARIES
     gufo_qwen3_embedding
     gufo_ext_runtime
+    gufo_ext_core
     gufo::qwen_family
     gufo_ext_hip
     hip::host
@@ -41,16 +44,18 @@ gufo_extension_target(
   LINK_LIBRARIES gufo_qwen3_embedding
 )
 
-# Host-only test for the Q8_0-packed weight path (no GPU, no model files):
-# the packed-format helpers and the host quantizer against gufo's CPU
-# dequant oracle. Links gufo_ext_runtime (like the golden test) so the
-# oracle header's published transitive includes resolve, and
-# gufo::qwen_family for the oracle implementation, like the golden test
-# does for the tokenizer.
+# Host-only test for the GGUF-loaded weight path (no GPU, no model files):
+# the packed-format helpers and the host converters against gufo's CPU
+# dequant oracle, plus a synthetic in-memory GGUF file exercising the
+# reader the loader uses (tensor enumeration, types, dims, mapped bytes).
+# Links gufo_ext_runtime (like the golden test) so the oracle and reader
+# headers' published transitive includes resolve, gufo_ext_core for the
+# reader implementation, and gufo::qwen_family for the oracle
+# implementation, like the golden test does for the tokenizer.
 gufo_extension_target(
   NAME qwen3_embedding_q8_test
   SOURCES src/tests/q8_test.cpp
-  LINK_LIBRARIES gufo_qwen3_embedding gufo_ext_runtime gufo::qwen_family
+  LINK_LIBRARIES gufo_qwen3_embedding gufo_ext_runtime gufo_ext_core gufo::qwen_family
 )
 
 gufo_extension_target(

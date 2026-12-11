@@ -65,28 +65,37 @@ settle into a claim about either engine overall.
 
 ## Q8-quantized weights
 
-The Q8 checkpoint (`tools/models/qwen3_embedding/quantize_q8.py` from the
-pinned BF16 file: linears plus embedding as U8-packed block_q8_0, norms
-BF16, 633,109,524 bytes / 0.5896 GiB) does not claim BF16 parity and is not
-held to the 0.9999 gate above. Measured on CPU with torch `2.15.0+cpu` and
-transformers `5.27.1`, dequantizing from the Q8 file bytes and running the
-same four fixture sequences (ids plus pooling EOS, last-token L2-normalized)
-against the committed float32 goldens:
+The quantized checkpoint is the official GGUF artifact
+(`Qwen/Qwen3-Embedding-0.6B-GGUF`, file `Qwen3-Embedding-0.6B-Q8_0.gguf`,
+639,150,592 bytes / 0.5954 GiB), installed as `qwen3-embedding-0.6b-q8_0`
+with the shared tokenizer and config files from the pinned BF16 repository.
+It does not claim BF16 parity and is not held to the 0.9999 gate above.
+There is no bespoke packed container and no converter: Q8_0 loads only
+from the official GGUF file. Measured on CPU with torch `2.15.0+cpu` and
+transformers `5.27.1`, dequantizing from the GGUF file bytes (block_q8_0
+d*q, F32 norms as stored) and running the same four fixture sequences
+(ids plus pooling EOS, last-token L2-normalized) against the committed
+float32 goldens:
 
 | scope | query-0 | query-1 | doc-0 | doc-1 | worst |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| linears Q8, embed BF16 | 0.999675 | 0.999610 | 0.999633 | 0.999551 | 0.999551 |
-| linears Q8, embed Q8 (full artifact) | 0.999665 | 0.999608 | 0.999628 | 0.999561 | 0.999561 |
+| official Q8_0.gguf (linears plus embedding Q8_0, norms F32) | 0.99966427 | 0.99960537 | 0.99962654 | 0.99956323 | 0.99956323 |
 
-The per-tensor Q8_0 round-trip on the same checkpoint is worst 0.999925 and
-mean 0.999985 cosine, so the end-to-end drop is the accumulated GEMM error,
-not one bad tensor. The derived gate for the quantized path is per-vector
-cosine at or above 0.9995: below both measured worsts (0.999551 and
-0.999561) with margin, and well above the llama.cpp reference-server
-query-1 outlier. The BF16 gate stays exactly 0.9999; a Q8 run must never be
-reported against it. The Q8 numbers above are CPU measurements of the
-quantization effect; on-device Q8 serving and residency were not measured
-here (no `gfx1151` device on the measuring host).
+The derived gate for the quantized path is per-vector cosine at or above
+0.9995: below the measured worst 0.99956323 with margin, and well above
+the llama.cpp reference-server query-1 outlier. The BF16 gate stays
+exactly 0.9999; a Q8 run must never be reported against it. The Q8 numbers
+above are CPU measurements of the quantization effect; on-device Q8
+serving and residency were not measured here (no `gfx1151` device on the
+measuring host).
+
+The official f16 GGUF artifact (`Qwen3-Embedding-0.6B-f16.gguf`) on the
+same CPU rig against the same goldens measures 1.00000000 on all four
+cases (raw worst 0.9999999999). It holds the 0.9999 gate with enormous
+margin and may reasonably be held tighter than q8_0, but no separate f16
+profile is shipped: the served precisions are BF16 (the default) and Q8_0
+(opt-in). The loader also accepts an all-F16 GGUF file through the same
+unanimous-precision check.
 
 ## Goldens
 

@@ -1,27 +1,22 @@
-// Q8_0-packed safetensors layout for the Qwen3-Embedding extension (host
-// only; no GPU code).
+// Q8_0 block geometry and host-side format conversions for the
+// Qwen3-Embedding extension (host only; no GPU code).
 //
-// A Q8 checkpoint is a model directory with the same tensor names as the
-// official BF16 checkpoint, where the GEMM weights (the seven linear
-// projections per layer) and optionally the token embedding are stored
-// quantized instead of BF16:
-//
-//   linear:  dtype U8, shape [rows, (cols / 32) * 34]
-//   embed:   dtype U8, shape [vocab, (hidden / 32) * 34]
-//   norms:   dtype BF16, unchanged shapes (RMSNorm weights stay dense)
-//
-// Each packed row holds, per 32-element logical block in K order, the GGML
-// block_q8_0 bytes: one fp16-LE scale d followed by 32 int8 codes, so the
-// stored value of element i is fp32(d) * qs[i] with no offset. This is the
-// same block layout and decode formula as gufo::quant::block_q8_0 and the CPU
+// Q8 weights arrive only through the official GGUF artifact
+// (Qwen/Qwen3-Embedding-0.6B-GGUF): each packed row holds, per 32-element
+// logical block in K order, the GGML block_q8_0 bytes (one fp16-LE scale d
+// followed by 32 int8 codes, stored value fp32(d) * qs). This is the same
+// block layout and decode formula as gufo::quant::block_q8_0 and the CPU
 // DequantizeQ8_0 oracle (gufo/ext/experimental/ggml_dequant.hpp), and the
 // same packing llama.cpp uses for Q8_0; the device GEMM decodes it in-kernel
 // with the same arithmetic (see src/hip/rr_gemm.hpp), so the weights stay
 // packed in device memory. All linear K here (1024/2048/3072) are multiples
-// of 32, matching the quantized route's block-alignment rule.
+// of 32.
 //
-// tools/models/qwen3_embedding/quantize_q8.py produces this layout from the
-// official BF16 checkpoint.
+// The GGUF file stores norms as F32 and (for the f16 artifact) linears as
+// F16; the device holds BF16. F32ToBf16Bits converts them on the host at
+// load with round-to-nearest-even. There is no bespoke packed-safetensors
+// container and no converter: BF16 loads from the official
+// model.safetensors, Q8_0 and F16 load from the official .gguf files.
 #pragma once
 
 #include <gufo/ext/experimental/ggml_dequant.hpp>
@@ -44,15 +39,6 @@ static_assert(sizeof(::gufo::quant::block_q8_0) == kBlockBytes,
 // ensure cols % kBlockElems == 0 (every linear K of this model is).
 [[nodiscard]] inline std::size_t PackedRowBytes(std::uint64_t cols) {
   return static_cast<std::size_t>(cols / kBlockElems) * kBlockBytes;
-}
-
-// True when a safetensors [rows?, packed?] shape is the Q8 packing of a
-// [rows, cols] logical matrix.
-[[nodiscard]] inline bool IsPackedShape(const std::vector<std::uint64_t>& shape,
-                                        std::uint64_t rows,
-                                        std::uint64_t cols) {
-  return shape.size() == 2 && shape[0] == rows && cols % kBlockElems == 0 &&
-         shape[1] == PackedRowBytes(cols);
 }
 
 // Portable fp32 -> fp16 bits, round-to-nearest-even. Scales are small
@@ -98,42 +84,20 @@ static_assert(sizeof(::gufo::quant::block_q8_0) == kBlockBytes,
   return out;
 }
 
-// Host Q8_0 quantizer with GGML semantics: per 32-element block,
-// d = max|x| / 127, q = clamp(round-half-away(x / d), -127, 127); an
-// all-zero block encodes as d = 0, q = 0. Used by the host unit test to check
-// the packed arithmetic against gufo's CPU oracle; the checkpoint converter
-// (tools/) implements the same rule.
-inline void QuantizeRowQ8_0(const float* src, void* dst, std::size_t cols) {
-  auto* out = static_cast<std::uint8_t*>(dst);
-  for (std::size_t b = 0; b < cols / kBlockElems; ++b) {
-    const float* blk = src + b * kBlockElems;
-    float amax = 0.0F;
-    for (std::size_t i = 0; i < kBlockElems; ++i) {
-      const float v = blk[i] < 0 ? -blk[i] : blk[i];
-      if (v > amax)
-        amax = v;
-    }
-    const float d = amax / 127.0F;
-    const std::uint16_t hs =
-        d == 0.0F ? 0 : Fp32ToFp16Bits(d);
-    out[0] = static_cast<std::uint8_t>(hs & 0xFFU);
-    out[1] = static_cast<std::uint8_t>(hs >> 8);
-    const float df = Fp16BitsToFp32(hs);
-    const float inv = df != 0.0F ? 1.0F / df : 0.0F;
-    for (std::size_t i = 0; i < kBlockElems; ++i) {
-      int qq = 0;
-      if (df != 0.0F) {
-        const float x = blk[i] * inv;
-        qq = static_cast<int>(x + (x >= 0 ? 0.5F : -0.5F));
-        if (qq > 127)
-          qq = 127;
-        if (qq < -127)
-          qq = -127;
-      }
-      out[2 + i] = static_cast<std::uint8_t>(static_cast<std::int8_t>(qq));
-    }
-    out += kBlockBytes;
+// Portable fp32 -> bf16 bits, round-to-nearest-even. Converts the GGUF
+// artifact's F32 norms (and, via Fp16BitsToFp32, its F16 weights) to the
+// device's BF16 at load. Inf maps to Inf, NaN to a quiet NaN.
+[[nodiscard]] inline std::uint16_t F32ToBf16Bits(float f) {
+  std::uint32_t u = 0;
+  std::memcpy(&u, &f, 4);
+  const std::uint32_t sign = u & 0x80000000U;
+  if ((u & 0x7F800000U) == 0x7F800000U) {
+    if ((u & 0x007FFFFFU) == 0)
+      return static_cast<std::uint16_t>((sign >> 16) | 0x7F80U);
+    return static_cast<std::uint16_t>((sign >> 16) | 0x7FC0U);
   }
+  const std::uint32_t lsb = (u >> 16) & 1U;
+  return static_cast<std::uint16_t>((u + 0x7FFFU + lsb) >> 16);
 }
 
 }  // namespace gufo::models::qwen3_embedding::q8

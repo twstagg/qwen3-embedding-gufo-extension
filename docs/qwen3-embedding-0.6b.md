@@ -4,18 +4,30 @@ Qwen3-Embedding-0.6B turns text into 1,024-dimensional vectors for search, clust
 
 ## Files
 
+Only two checkpoints are supported. The official BF16 safetensors
+checkpoint (`Qwen/Qwen3-Embedding-0.6B`) is the default and behaves exactly
+as before:
+
 ```sh
 gufo model install qwen3-embedding-0.6b
 ```
 
-Only the official BF16 safetensors checkpoint (`Qwen/Qwen3-Embedding-0.6B`)
-is supported, not GGUF files. A Q8_0-packed safetensors file produced by
-`tools/models/qwen3_embedding/quantize_q8.py` from that checkpoint is also
-supported: the engine detects it by dtype, keeps the packed weights resident
-on the device, and serves it with the in-kernel Q8_0 decoder. The BF16
-checkpoint stays the default and behaves exactly as before. RMSNorm weights
-are always BF16. Q8 vectors are close to, but not at, BF16 parity: see the
-[quality report](QUALITY.md#q8-quantized-weights) for the measured gate.
+The official Q8_0 GGUF artifact (`Qwen/Qwen3-Embedding-0.6B-GGUF`, file
+`Qwen3-Embedding-0.6B-Q8_0.gguf`) is the opt-in quantized path:
+
+```sh
+gufo model install qwen3-embedding-0.6b-q8_0
+gufo serve embedding --model qwen3-embedding-0.6b-q8_0
+```
+
+The engine detects each linear tensor's GGML type, keeps Q8_0 weights
+packed on the device, and decodes them in-kernel. The GGUF file stores
+norms as F32 and converts them to BF16 at load. A mixed or unknown
+precision set is a hard error, never a silent conversion. There is no
+bespoke packed-safetensors container and no converter: Q8 loads only from
+the official GGUF file, BF16 only from the official `model.safetensors`.
+Q8 vectors are close to, but not at, BF16 parity: see the
+[quality report](QUALITY.md#q8-quantized-weights) for the measured gates.
 
 ## Run
 

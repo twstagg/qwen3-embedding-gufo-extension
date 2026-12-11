@@ -1,18 +1,25 @@
-// Host-only test for the Q8_0-packed weight path (no GPU, no model files).
+// Host-only test for the GGUF-loaded weight path (no GPU, no model files).
 //
-// Checks the packed format helpers in src/q8.hpp against gufo's own CPU
+// Checks the packed-format helpers in src/q8.hpp against gufo's own CPU
 // oracle (gufo::quant::DequantizeQ8_0 / DotProductQ8_0, the same decode
-// formula the device GEMM implements in-kernel): a host-quantized row must
-// dequantize through the oracle to the manual d*q values, the dot product
-// must match, and the packed geometry must be exactly the Q8 checkpoint
-// layout (U8 [rows, cols/32*34]) the loader accepts.
+// formula the device GEMM implements in-kernel): a hand-packed Q8_0 row
+// must dequantize through the oracle to the manual d*q values and the dot
+// product must match. A synthetic in-memory GGUF file exercises the exact
+// reader the loader uses (gufo::core::GgufReader::OpenMemory): tensor
+// enumeration, GGML types, dimensions, byte counts and mapped payload
+// bytes. The BF16/F32 host converters the GGUF loader needs are checked
+// against exact reference values.
 #include <gufo/ext/experimental/ggml_dequant.hpp>
+#include <gufo/ext/gguf_reader.hpp>
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "src/q8.hpp"
@@ -33,6 +40,80 @@ bool Near(float a, float b, float eps = 1e-6F) {
   return std::fabs(a - b) <= eps;
 }
 
+void PutU32(std::vector<std::uint8_t>& out, std::uint32_t v) {
+  for (int i = 0; i < 4; ++i)
+    out.push_back(static_cast<std::uint8_t>(v >> (8 * i)));
+}
+
+void PutU64(std::vector<std::uint8_t>& out, std::uint64_t v) {
+  for (int i = 0; i < 8; ++i)
+    out.push_back(static_cast<std::uint8_t>(v >> (8 * i)));
+}
+
+void PutStr(std::vector<std::uint8_t>& out, const char* s) {
+  const std::size_t n = std::strlen(s);
+  PutU64(out, n);
+  out.insert(out.end(), s, s + n);
+}
+
+// Minimal GGUF v3 file in memory: one string metadata entry plus three
+// tensors (Q8_0 [32,32], F16 [32,2], F32 [64]) with known payload bytes.
+// Tensor offsets are multiples of the default 32-byte alignment, as the
+// reader requires.
+std::vector<std::uint8_t> SyntheticGguf() {
+  std::vector<std::uint8_t> out;
+  out.insert(out.end(), {'G', 'G', 'U', 'F'});
+  PutU32(out, 3);  // version
+  PutU64(out, 3);  // tensor count
+  PutU64(out, 1);  // metadata count
+  PutStr(out, "general.architecture");
+  PutU32(out, 8);  // string
+  PutStr(out, "qwen3");
+  auto tensor = [&](const char* name, std::uint32_t ndims,
+                     const std::uint64_t* dims, std::uint32_t type,
+                     std::uint64_t offset) {
+    PutStr(out, name);
+    PutU32(out, ndims);
+    for (std::uint32_t i = 0; i < ndims; ++i)
+      PutU64(out, dims[i]);
+    PutU32(out, type);
+    PutU64(out, offset);
+  };
+  const std::uint64_t q8_dims[2] = {32, 32};
+  const std::uint64_t f16_dims[2] = {32, 2};
+  const std::uint64_t f32_dims[1] = {64};
+  // Q8_0 = 8, F16 = 1, F32 = 0 in the GGML type enum.
+  tensor("w.q8", 2, q8_dims, 8, 0);
+  tensor("w.f16", 2, f16_dims, 1, 1088);
+  tensor("n.f32", 1, f32_dims, 0, 1216);
+  while (out.size() % 32 != 0)
+    out.push_back(0);
+  // Payload: 1088 Q8_0 bytes, 128 F16 bytes, 256 F32 bytes.
+  const std::uint16_t scale = q8::Fp32ToFp16Bits(4.0F / 127.0F);
+  for (int block = 0; block < 32; ++block) {
+    if (block == 0) {
+      out.push_back(static_cast<std::uint8_t>(scale & 0xFFU));
+      out.push_back(static_cast<std::uint8_t>(scale >> 8));
+      for (int i = 0; i < 32; ++i)
+        out.push_back(static_cast<std::uint8_t>(i - 16));
+    } else {
+      for (int i = 0; i < 34; ++i)
+        out.push_back(0);
+    }
+  }
+  for (int i = 0; i < 64; ++i) {  // 1.0f in F16-LE
+    out.push_back(0x00);
+    out.push_back(0x3CU);
+  }
+  for (int i = 0; i < 64; ++i) {  // 2.0f in F32-LE
+    out.push_back(0x00);
+    out.push_back(0x00);
+    out.push_back(0x00);
+    out.push_back(0x40);
+  }
+  return out;
+}
+
 }  // namespace
 
 int main() {
@@ -43,30 +124,59 @@ int main() {
   Expect(Near(q8::Fp16BitsToFp32(0xC000), -2.0F),
          "fp16 0xC000 decodes to -2.0f");
 
-  // Packed geometry: the exact widths the loader accepts.
+  // bf16 conversions the GGUF loader uses (F32 norms, F16 weights).
+  Expect(q8::F32ToBf16Bits(1.0F) == 0x3F80, "1.0f encodes as bf16 0x3F80");
+  Expect(q8::F32ToBf16Bits(-2.0F) == 0xC000, "-2.0f encodes as bf16 0xC000");
+  Expect(q8::F32ToBf16Bits(0.0F) == 0x0000, "0.0f encodes as bf16 0x0000");
+  Expect(q8::F32ToBf16Bits(std::numeric_limits<float>::infinity()) == 0x7F80,
+         "+inf encodes as bf16 inf");
+  Expect(q8::F32ToBf16Bits(-std::numeric_limits<float>::infinity()) ==
+             0xFF80,
+         "-inf encodes as bf16 -inf");
+  Expect(q8::F32ToBf16Bits(std::numeric_limits<float>::quiet_NaN()) ==
+             0x7FC0,
+         "nan encodes as bf16 qnan");
+  Expect(q8::F32ToBf16Bits(q8::Fp16BitsToFp32(0x3C00)) == 0x3F80,
+         "f16 0x3C00 converts to bf16 0x3F80");
+
+  // Packed geometry: the exact widths the loader uploads.
   Expect(q8::PackedRowBytes(1024) == 1088, "K=1024 packs to 1088 bytes/row");
   Expect(q8::PackedRowBytes(2048) == 2176, "K=2048 packs to 2176 bytes/row");
   Expect(q8::PackedRowBytes(3072) == 3264, "K=3072 packs to 3264 bytes/row");
-  Expect(q8::IsPackedShape({2048, 1088}, 2048, 1024),
-         "q_proj packed shape accepted");
-  Expect(q8::IsPackedShape({1024, 3264}, 1024, 3072),
-         "down_proj packed shape accepted");
-  Expect(!q8::IsPackedShape({2048, 1024}, 2048, 1024),
-         "dense shape is not a packed shape");
-  Expect(!q8::IsPackedShape({2048, 1087}, 2048, 1024),
-         "short packed row rejected");
   Expect(sizeof(::gufo::quant::block_q8_0) == 34,
          "gufo block_q8_0 is 34 bytes");
+  // The packing widths agree with the GGUF reader's own row sizing.
+  Expect(q8::PackedRowBytes(1024) ==
+             ::gufo::core::QuantizedRowBytes(::gufo::core::GgmlType::kQ8_0,
+                                             1024),
+         "packed width matches QuantizedRowBytes(Q8_0, 1024)");
+  Expect(q8::PackedRowBytes(2048) ==
+             ::gufo::core::QuantizedRowBytes(::gufo::core::GgmlType::kQ8_0,
+                                             2048),
+         "packed width matches QuantizedRowBytes(Q8_0, 2048)");
+  Expect(q8::PackedRowBytes(3072) ==
+             ::gufo::core::QuantizedRowBytes(::gufo::core::GgmlType::kQ8_0,
+                                             3072),
+         "packed width matches QuantizedRowBytes(Q8_0, 3072)");
+  Expect(::gufo::core::EncodedSizeBytes(::gufo::core::GgmlType::kF16, 2048) ==
+             4096,
+         "EncodedSizeBytes(F16, 2048) is 4096");
+  Expect(::gufo::core::EncodedSizeBytes(::gufo::core::GgmlType::kF32, 1024) ==
+             4096,
+         "EncodedSizeBytes(F32, 1024) is 4096");
+  Expect(std::string(::gufo::core::ToString(::gufo::core::GgmlType::kQ8_0)) ==
+             "Q8_0",
+         "GGML type 8 names Q8_0");
 
-  // Quantize one block with a known answer, then check gufo's oracle
-  // decodes our bytes to the manual d*q values.
-  alignas(4) float row[32];
-  for (int i = 0; i < 32; ++i)
-    row[i] = (i - 16) * 0.25F;  // amax = 4.0, d = 4/127
+  // One hand-packed block with a known answer, then gufo's oracle must
+  // decode our bytes to the manual d*q values.
+  const std::uint16_t scale = q8::Fp32ToFp16Bits(4.0F / 127.0F);
   std::uint8_t packed[q8::kBlockBytes];
-  q8::QuantizeRowQ8_0(row, packed, 32);
-  const float d = q8::Fp16BitsToFp32(
-      static_cast<std::uint16_t>(packed[0] | (packed[1] << 8)));
+  packed[0] = static_cast<std::uint8_t>(scale & 0xFFU);
+  packed[1] = static_cast<std::uint8_t>(scale >> 8);
+  for (int i = 0; i < 32; ++i)
+    packed[2 + i] = static_cast<std::uint8_t>(i - 16);
+  const float d = q8::Fp16BitsToFp32(scale);
   Expect(Near(d, 4.0F / 127.0F, 2e-6F), "block scale is amax/127 in fp16");
   float oracle[32];
   ::gufo::quant::DequantizeQ8_0(packed, oracle, 32);
@@ -78,14 +188,6 @@ int main() {
       decode_ok = false;
   }
   Expect(decode_ok, "gufo DequantizeQ8_0 matches manual d*q on our packing");
-  bool codes_ok = true;
-  for (int i = 0; i < 32; ++i) {
-    const int want = static_cast<int>(std::round(row[i] / d));
-    const int got = static_cast<std::int8_t>(packed[2 + i]);
-    if (want != got)
-      codes_ok = false;
-  }
-  Expect(codes_ok, "codes are round(x/d) clamped to [-127, 127]");
 
   // Oracle dot product against the manual dot over the same bytes.
   std::vector<float> x(32);
@@ -100,13 +202,7 @@ int main() {
          "gufo DotProductQ8_0 matches the manual dot");
 
   // All-zero block: scale zero, codes zero, oracle decodes exact zeros.
-  float zeros[32] = {};
-  std::uint8_t zpacked[q8::kBlockBytes];
-  q8::QuantizeRowQ8_0(zeros, zpacked, 32);
-  bool zero_ok = zpacked[0] == 0 && zpacked[1] == 0;
-  for (int i = 0; i < 32; ++i)
-    zero_ok = zero_ok && zpacked[2 + i] == 0;
-  Expect(zero_ok, "zero block packs as zero scale and zero codes");
+  std::uint8_t zpacked[q8::kBlockBytes] = {};
   float zdec[32];
   for (float& v : zdec)
     v = 99.0F;
@@ -116,32 +212,89 @@ int main() {
     zdec_ok = zdec_ok && v == 0.0F;
   Expect(zdec_ok, "zero block dequantizes to exact zeros");
 
-  // Multi-block row: each block carries its own scale.
-  float two[64];
+  // Two-block row with a hand-set scale per block.
+  const std::uint16_t s0 = q8::Fp32ToFp16Bits(0.5F / 127.0F);
+  const std::uint16_t s1 = q8::Fp32ToFp16Bits(64.0F / 127.0F);
+  std::uint8_t two_packed[2 * q8::kBlockBytes] = {};
+  two_packed[0] = static_cast<std::uint8_t>(s0 & 0xFFU);
+  two_packed[1] = static_cast<std::uint8_t>(s0 >> 8);
+  two_packed[34] = static_cast<std::uint8_t>(s1 & 0xFFU);
+  two_packed[35] = static_cast<std::uint8_t>(s1 >> 8);
   for (int i = 0; i < 32; ++i) {
-    two[i] = 0.5F;
-    two[32 + i] = -64.0F + i;
+    two_packed[2 + i] = static_cast<std::uint8_t>(100);       // +100
+    two_packed[36 + i] = static_cast<std::uint8_t>(-64);      // -64
   }
-  std::uint8_t two_packed[2 * q8::kBlockBytes];
-  q8::QuantizeRowQ8_0(two, two_packed, 64);
   float two_dec[64];
   ::gufo::quant::DequantizeQ8_0(two_packed, two_dec, 64);
-  const float d0 = q8::Fp16BitsToFp32(
-      static_cast<std::uint16_t>(two_packed[0] | (two_packed[1] << 8)));
-  const float d1 = q8::Fp16BitsToFp32(static_cast<std::uint16_t>(
-      two_packed[34] | (two_packed[35] << 8)));
-  Expect(Near(d0, 0.5F / 127.0F, 1e-5F) && Near(d1, 64.0F / 127.0F, 5e-4F),
-         "each 32-block carries its own scale");
-  bool two_ok = true;
-  for (int i = 0; i < 64; ++i) {
-    const std::uint8_t* blk = two_packed + (i / 32) * q8::kBlockBytes;
-    const float dd = (i < 32) ? d0 : d1;
-    const float want =
-        dd * static_cast<float>(static_cast<std::int8_t>(blk[2 + i % 32]));
-    if (!Near(two_dec[i], want, 1e-6F))
-      two_ok = false;
-  }
+  const float d0 = q8::Fp16BitsToFp32(s0);
+  const float d1 = q8::Fp16BitsToFp32(s1);
+  bool two_ok = Near(two_dec[0], d0 * 100.0F, 1e-6F) &&
+                Near(two_dec[32], d1 * -64.0F, 1e-4F);
   Expect(two_ok, "two-block row decodes block by block");
+
+  // The synthetic GGUF file through the reader the loader uses.
+  const std::vector<std::uint8_t> gguf = SyntheticGguf();
+  std::string err;
+  auto reader = ::gufo::core::GgufReader::OpenMemory(
+      gguf.data(), gguf.size(), &err);
+  Expect(reader != nullptr, "synthetic GGUF opens in memory");
+  if (reader != nullptr) {
+    Expect(reader->GetVersion() == 3, "GGUF version is 3");
+    Expect(reader->GetTensorCount() == 3, "GGUF holds three tensors");
+    Expect(reader->GetMetadataCount() == 1, "GGUF holds one metadata entry");
+    Expect(reader->GetMetadataString("general.architecture").value_or("") ==
+                 "qwen3",
+         "GGUF metadata string reads back");
+    const ::gufo::core::GgufTensorInfo* q8t =
+        reader->FindTensor("w.q8");
+    Expect(q8t != nullptr, "GGUF Q8_0 tensor is found by name");
+    if (q8t != nullptr) {
+      Expect(q8t->type == ::gufo::core::GgmlType::kQ8_0,
+             "GGUF Q8_0 tensor reports type Q8_0");
+      Expect(q8t->dimensions == std::vector<std::uint64_t>{32, 32},
+             "GGUF Q8_0 tensor dims are [32, 32]");
+      Expect(q8t->size_bytes == 1088, "GGUF Q8_0 tensor is 1088 bytes");
+      const auto* bytes = static_cast<const std::uint8_t*>(q8t->data);
+      Expect(bytes[0] == packed[0] && bytes[1] == packed[1] &&
+                 bytes[2] == packed[2],
+             "GGUF Q8_0 payload bytes match the packed block");
+      float dec[32];
+      ::gufo::quant::DequantizeQ8_0(bytes, dec, 32);
+      Expect(Near(dec[0], d * -16.0F, 1e-7F),
+             "GGUF Q8_0 payload decodes through the oracle");
+    }
+    const ::gufo::core::GgufTensorInfo* f16t =
+        reader->FindTensor("w.f16");
+    Expect(f16t != nullptr, "GGUF F16 tensor is found by name");
+    if (f16t != nullptr) {
+      Expect(f16t->type == ::gufo::core::GgmlType::kF16,
+             "GGUF F16 tensor reports type F16");
+      Expect(f16t->dimensions == std::vector<std::uint64_t>{32, 2},
+             "GGUF F16 tensor dims are [32, 2]");
+      Expect(f16t->size_bytes == 128, "GGUF F16 tensor is 128 bytes");
+      const auto* bytes = static_cast<const std::uint8_t*>(f16t->data);
+      Expect(bytes[0] == 0x00 && bytes[1] == 0x3C,
+             "GGUF F16 payload holds 1.0f bits");
+    }
+    const ::gufo::core::GgufTensorInfo* f32t =
+        reader->FindTensor("n.f32");
+    Expect(f32t != nullptr, "GGUF F32 tensor is found by name");
+    if (f32t != nullptr) {
+      Expect(f32t->type == ::gufo::core::GgmlType::kF32,
+             "GGUF F32 tensor reports type F32");
+      Expect(f32t->dimensions == std::vector<std::uint64_t>{64},
+             "GGUF F32 tensor dims are [64]");
+      Expect(f32t->size_bytes == 256, "GGUF F32 tensor is 256 bytes");
+    }
+    Expect(reader->FindTensor("missing") == nullptr,
+           "GGUF lookup misses unknown names");
+    Expect(reader->FirstUnsizedTensor() == nullptr,
+           "every synthetic tensor is sized");
+    const auto regions = reader->GetMappedRegions();
+    Expect(regions.size() == 1 && regions[0].size == gguf.size() &&
+               regions[0].data == gguf.data(),
+           "GGUF mapped region covers the payload");
+  }
 
   std::printf("RESULT qwen3_embedding_q8_test %s\n",
               failures ? "FAIL" : "PASS");

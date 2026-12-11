@@ -8,7 +8,14 @@ Qwen3-Embedding-0.6B turns text into 1,024-dimensional vectors for search, clust
 gufo model install qwen3-embedding-0.6b
 ```
 
-Only the official BF16 safetensors checkpoint (`Qwen/Qwen3-Embedding-0.6B`) is supported, not GGUF or quantized files.
+Only the official BF16 safetensors checkpoint (`Qwen/Qwen3-Embedding-0.6B`)
+is supported, not GGUF files. A Q8_0-packed safetensors file produced by
+`tools/models/qwen3_embedding/quantize_q8.py` from that checkpoint is also
+supported: the engine detects it by dtype, keeps the packed weights resident
+on the device, and serves it with the in-kernel Q8_0 decoder. The BF16
+checkpoint stays the default and behaves exactly as before. RMSNorm weights
+are always BF16. Q8 vectors are close to, but not at, BF16 parity: see the
+[quality report](QUALITY.md#q8-quantized-weights) for the measured gate.
 
 ## Run
 

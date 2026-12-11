@@ -42,6 +42,9 @@ gufo model install qwen3-embedding-0.6b
 
 Only the single-file BF16 `model.safetensors` plus its tokenizer and
 sentence-transformers files are supported (pinned in `models.lock.json`).
+A Q8_0-packed `model.safetensors` produced from it by
+`tools/models/qwen3_embedding/quantize_q8.py` is also served (see
+`docs/qwen3-embedding-0.6b.md`); the BF16 file stays the default.
 Weights carry their own license (Apache-2.0); they are never bundled here.
 
 ## Build

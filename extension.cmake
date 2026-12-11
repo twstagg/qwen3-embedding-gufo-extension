@@ -41,6 +41,18 @@ gufo_extension_target(
   LINK_LIBRARIES gufo_qwen3_embedding
 )
 
+# Host-only test for the Q8_0-packed weight path (no GPU, no model files):
+# the packed-format helpers and the host quantizer against gufo's CPU
+# dequant oracle. Links gufo_ext_runtime (like the golden test) so the
+# oracle header's published transitive includes resolve, and
+# gufo::qwen_family for the oracle implementation, like the golden test
+# does for the tokenizer.
+gufo_extension_target(
+  NAME qwen3_embedding_q8_test
+  SOURCES src/tests/q8_test.cpp
+  LINK_LIBRARIES gufo_qwen3_embedding gufo_ext_runtime gufo::qwen_family
+)
+
 gufo_extension_target(
   NAME qwen3_embedding_embedding_golden_test
   SOURCES src/tests/embedding_golden_test.cpp
@@ -55,6 +67,11 @@ endif()
 if(TARGET qwen3_embedding_probe_test)
   add_test(NAME qwen3_embedding.probe COMMAND qwen3_embedding_probe_test)
   set_tests_properties(qwen3_embedding.probe PROPERTIES
+    LABELS "cpu;qwen3-embedding")
+endif()
+if(TARGET qwen3_embedding_q8_test)
+  add_test(NAME qwen3_embedding.q8 COMMAND qwen3_embedding_q8_test)
+  set_tests_properties(qwen3_embedding.q8 PROPERTIES
     LABELS "cpu;qwen3-embedding")
 endif()
 if(TARGET qwen3_embedding_embedding_golden_test)

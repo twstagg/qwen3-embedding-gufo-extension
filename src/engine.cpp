@@ -14,6 +14,7 @@
 #include <stdexcept>
 
 #include "src/hip/kernels.hpp"
+#include "src/q8.hpp"
 
 namespace gufo::models::qwen3_embedding {
 namespace {
@@ -108,9 +109,23 @@ struct Engine::Impl {
   struct LayerW {
     DevBuf<std::uint16_t> in_norm, post_norm, q_norm, k_norm, wqkv, wo, wgu,
         wdown;
+    // Q8-packed GEMM weights (block_q8_0 rows, see src/q8.hpp), resident on
+    // the device when the checkpoint is quantized. The bf16 buffers above
+    // stay empty in that mode; nothing is ever expanded to bf16.
+    DevBuf<std::uint8_t> q_wqkv, q_wo, q_wgu, q_wdown;
   };
   std::vector<LayerW> layers;
   DevBuf<std::uint16_t> embed, final_norm;
+  DevBuf<std::uint8_t> q_embed;
+  // Weight residency format. kBf16 is the official checkpoint (the legacy
+  // path, unchanged). kQ8 keeps the seven linears per layer packed and
+  // decodes them in-kernel. The embedding table is flagged independently:
+  // a Q8-linear checkpoint may still carry a bf16 embedding.
+  enum class WeightFormat { kBf16, kQ8 };
+  WeightFormat wfmt_{WeightFormat::kBf16};
+  bool embed_q8_{false};
+  // Packed row widths in bytes for K = hidden / QWidth / intermediate.
+  std::size_t rb_h_{0}, rb_qw_{0}, rb_i_{0};
   DevBuf<float> inv_freq;
   // Head rows reused for the final-norm dump path: the Head kernel writes the
   // fp32 normed hidden row and two head dots; the embedding keeps the hidden
@@ -176,6 +191,12 @@ struct Engine::Impl {
   // rows x cols matrix into dst at row `row0`, row pitch ld (elements).
   void UploadRows(DevBuf<std::uint16_t>& dst, std::size_t row0, std::size_t ld,
                   const char* src, std::size_t rows, std::size_t cols);
+  // Packed Q8 rows into dst at row `row0`: `packed_width` bytes per source
+  // row, `row_bytes` bytes per device row (equal here; kept separate so the
+  // call mirrors UploadRows).
+  void UploadRowsQ8(DevBuf<std::uint8_t>& dst, std::size_t row0,
+                     std::size_t row_bytes, const char* src, std::size_t rows,
+                     std::size_t packed_width);
   void Capacity(int tokens, int inputs, const k::AttnPlan& full,
                 const k::AttnPlan& trim);
   Status Forward(const std::vector<const std::vector<std::int32_t>*>& batch,
@@ -196,6 +217,14 @@ void Engine::Impl::UploadRows(DevBuf<std::uint16_t>& dst, std::size_t row0,
                       hipMemcpyHostToDevice));
   QEM_HIP(hipDeviceSynchronize());  // the 2-D copy of pageable memory may
                                     // return before the host buffer is consumed
+}
+
+void Engine::Impl::UploadRowsQ8(DevBuf<std::uint8_t>& dst, std::size_t row0,
+                                std::size_t row_bytes, const char* src,
+                                std::size_t rows, std::size_t packed_width) {
+  QEM_HIP(hipMemcpy2D(dst.p + row0 * row_bytes, row_bytes, src, packed_width,
+                      packed_width, rows, hipMemcpyHostToDevice));
+  QEM_HIP(hipDeviceSynchronize());
 }
 
 void Engine::Impl::LoadWeights(const std::string& dir) {
@@ -224,49 +253,135 @@ void Engine::Impl::LoadWeights(const std::string& dir) {
   struct Info {
     std::uint64_t b{0}, e{0};
     std::vector<std::uint64_t> shape;
+    safetensors::Dtype dtype{safetensors::Dtype::kBF16};
   };
   std::map<std::string, Info> tensors;
-  for (const safetensors::Tensor& t : header.tensors) {
-    if (t.dtype != safetensors::Dtype::kBF16)
-      throw std::runtime_error("tensor " + t.name + " is not BF16");
-    tensors[t.name] = Info{t.begin, t.end, t.shape};
-  }
+  for (const safetensors::Tensor& t : header.tensors)
+    tensors[t.name] = Info{t.begin, t.end, t.shape, t.dtype};
   std::vector<char> staging;
-  auto read = [&](const std::string& name,
-                  const std::vector<std::uint64_t>& shape,
-                  std::size_t* elems) -> const char* {
+  auto raw_bytes = [&](const std::string& name)
+      -> std::pair<const char*, std::uint64_t> {
     auto it = tensors.find(name);
     if (it == tensors.end())
       throw std::runtime_error("missing tensor " + name);
-    if (it->second.shape != shape)
-      throw std::runtime_error("unexpected shape for " + name);
     const std::uint64_t n = it->second.e - it->second.b;
     staging.resize(n);
     f.seekg(static_cast<std::streamoff>(base + it->second.b));
     f.read(staging.data(), static_cast<std::streamsize>(n));
     if (!f)
       throw std::runtime_error("short read for " + name);
+    return {staging.data(), n};
+  };
+  auto read_bf16 = [&](const std::string& name,
+                        const std::vector<std::uint64_t>& shape,
+                        std::size_t* elems) -> const char* {
+    auto it = tensors.find(name);
+    if (it == tensors.end())
+      throw std::runtime_error("missing tensor " + name);
+    if (it->second.dtype != safetensors::Dtype::kBF16 ||
+        it->second.shape != shape)
+      throw std::runtime_error("unexpected dtype or shape for " + name);
+    const auto [p, n] = raw_bytes(name);
     *elems = n / 2;
-    return staging.data();
+    return p;
+  };
+  auto read_q8 = [&](const std::string& name, std::uint64_t rows,
+                      std::uint64_t cols,
+                      std::size_t* nbytes) -> const char* {
+    auto it = tensors.find(name);
+    if (it == tensors.end())
+      throw std::runtime_error("missing tensor " + name);
+    if (it->second.dtype != safetensors::Dtype::kU8 ||
+        !q8::IsPackedShape(it->second.shape, rows, cols))
+      throw std::runtime_error("unexpected dtype or shape for " + name +
+                               " (want U8-packed Q8_0)");
+    const auto [p, n] = raw_bytes(name);
+    if (n != rows * q8::PackedRowBytes(cols))
+      throw std::runtime_error("byte count mismatch for " + name);
+    *nbytes = static_cast<std::size_t>(n);
+    return p;
   };
   auto put = [&](DevBuf<std::uint16_t>& dst, const std::string& name,
                  const std::vector<std::uint64_t>& shape) {
     std::size_t e = 0;
-    const char* p = read(name, shape, &e);
+    const char* p = read_bf16(name, shape, &e);
     dst.Alloc(e);
     device_bytes += e * 2;
     Upload(dst, 0, p, e);
+  };
+  auto put_q8 = [&](DevBuf<std::uint8_t>& dst, const std::string& name,
+                     std::uint64_t rows, std::uint64_t cols) {
+    std::size_t n = 0;
+    const char* p = read_q8(name, rows, cols, &n);
+    dst.Alloc(n);
+    device_bytes += n;
+    QEM_HIP(hipMemcpy(dst.p, p, n, hipMemcpyHostToDevice));
   };
   const std::uint64_t H = cfg.hidden, I = cfg.inter,
                       QW = static_cast<std::uint64_t>(cfg.heads) * cfg.head_dim,
                       KW = static_cast<std::uint64_t>(cfg.kv_heads) *
                            cfg.head_dim;
+  // A linear's kind: BF16 dense or Q8-packed (U8, block_q8_0 rows). Anything
+  // else is rejected here with the expected layouts named.
+  enum class Kind { kBf16, kQ8 };
+  auto kind_of = [&](const std::string& name, std::uint64_t rows,
+                      std::uint64_t cols) -> Kind {
+    auto it = tensors.find(name);
+    if (it == tensors.end())
+      throw std::runtime_error("missing tensor " + name);
+    if (it->second.dtype == safetensors::Dtype::kBF16 &&
+        it->second.shape == std::vector<std::uint64_t>{rows, cols})
+      return Kind::kBf16;
+    if (it->second.dtype == safetensors::Dtype::kU8 &&
+        q8::IsPackedShape(it->second.shape, rows, cols))
+      return Kind::kQ8;
+    throw std::runtime_error(
+        "tensor " + name +
+        " is neither BF16 [rows, cols] nor U8-packed Q8_0 [rows, "
+        "cols/32*34]");
+  };
+  auto require_kind = [&](const std::string& name, std::uint64_t rows,
+                           std::uint64_t cols, Kind want) {
+    if (kind_of(name, rows, cols) != want)
+      throw std::runtime_error(
+          "mixed BF16/Q8_0 linear weights (tensor " + name +
+          "): a checkpoint is either all BF16 or all Q8_0");
+  };
+  // The seven linears are unanimous: all BF16 (the official checkpoint, the
+  // legacy path) or all Q8-packed (decoded in-kernel, resident). Mixed
+  // checkpoints are rejected rather than half-served.
+  const bool q8_mode =
+      kind_of("layers.0.self_attn.q_proj.weight", QW, H) == Kind::kQ8;
+  wfmt_ = q8_mode ? WeightFormat::kQ8 : WeightFormat::kBf16;
+  rb_h_ = q8::PackedRowBytes(H);
+  rb_qw_ = q8::PackedRowBytes(QW);
+  rb_i_ = q8::PackedRowBytes(I);
   // Qwen3-Embedding-0.6B stores bare tensor names (embed_tokens.weight,
   // layers.*, norm.weight); the reranker and LLM use the model.* prefix.
   // The forward was copied from the reranker, but the names must match the
   // embedding checkpoint or every load fails with "missing tensor
   // model.embed_tokens.weight".
-  put(embed, "embed_tokens.weight", {static_cast<std::uint64_t>(cfg.vocab), H});
+  const Kind want = q8_mode ? Kind::kQ8 : Kind::kBf16;
+  {
+    const std::string name = "embed_tokens.weight";
+    const std::uint64_t V = static_cast<std::uint64_t>(cfg.vocab);
+    auto it = tensors.find(name);
+    if (it == tensors.end())
+      throw std::runtime_error("missing tensor " + name);
+    if (it->second.dtype == safetensors::Dtype::kBF16 &&
+        it->second.shape == std::vector<std::uint64_t>{V, H}) {
+      put(embed, name, {V, H});
+      embed_q8_ = false;
+    } else if (it->second.dtype == safetensors::Dtype::kU8 &&
+               q8::IsPackedShape(it->second.shape, V, H)) {
+      put_q8(q_embed, name, V, H);
+      embed_q8_ = true;
+    } else {
+      throw std::runtime_error(
+          "tensor " + name +
+          " is neither BF16 [vocab, hidden] nor U8-packed Q8_0");
+    }
+  }
   put(final_norm, "norm.weight", {H});
   layers.resize(static_cast<std::size_t>(cfg.layers));
   for (int l = 0; l < cfg.layers; ++l) {
@@ -278,37 +393,67 @@ void Engine::Impl::LoadWeights(const std::string& dir) {
         {static_cast<std::uint64_t>(cfg.head_dim)});
     put(w.k_norm, p + "self_attn.k_norm.weight",
         {static_cast<std::uint64_t>(cfg.head_dim)});
-    std::size_t e = 0;
-    // Linear weights are repacked with row pitch k + 64 (same bytes per row,
-    // padding never read).
-    auto put_pitched = [&](DevBuf<std::uint16_t>& dst, const std::string& name,
-                           std::uint64_t rows, std::uint64_t cols,
-                           std::size_t ld) {
-      const char* src = read(name, {rows, cols}, &e);
-      dst.Alloc(rows * ld);
-      QEM_HIP(hipMemset(dst.p, 0, rows * ld * 2));
-      device_bytes += rows * ld * 2;
-      UploadRows(dst, 0, ld, src, rows, cols);
-    };
-    put_pitched(w.wo, p + "self_attn.o_proj.weight", H, QW, kLdQ);
-    put_pitched(w.wdown, p + "mlp.down_proj.weight", H, I, kLdI);
-    // Fused projections: exact byte copies of the three (two) matrices, stacked
-    // row-wise (row pitch k + 64).
-    w.wqkv.Alloc((QW + 2 * KW) * kLdH);
-    w.wgu.Alloc(2 * I * kLdH);
-    QEM_HIP(hipMemset(w.wqkv.p, 0, (QW + 2 * KW) * kLdH * 2));
-    QEM_HIP(hipMemset(w.wgu.p, 0, 2 * I * kLdH * 2));
-    device_bytes += (QW + 2 * KW) * kLdH * 2 + 2 * I * kLdH * 2;
-    const char* q = read(p + "self_attn.q_proj.weight", {QW, H}, &e);
-    UploadRows(w.wqkv, 0, kLdH, q, QW, H);
-    const char* kk = read(p + "self_attn.k_proj.weight", {KW, H}, &e);
-    UploadRows(w.wqkv, QW, kLdH, kk, KW, H);
-    const char* vv = read(p + "self_attn.v_proj.weight", {KW, H}, &e);
-    UploadRows(w.wqkv, QW + KW, kLdH, vv, KW, H);
-    const char* g = read(p + "mlp.gate_proj.weight", {I, H}, &e);
-    UploadRows(w.wgu, 0, kLdH, g, I, H);
-    const char* u = read(p + "mlp.up_proj.weight", {I, H}, &e);
-    UploadRows(w.wgu, I, kLdH, u, I, H);
+    require_kind(p + "self_attn.q_proj.weight", QW, H, want);
+    require_kind(p + "self_attn.k_proj.weight", KW, H, want);
+    require_kind(p + "self_attn.v_proj.weight", KW, H, want);
+    require_kind(p + "self_attn.o_proj.weight", H, QW, want);
+    require_kind(p + "mlp.gate_proj.weight", I, H, want);
+    require_kind(p + "mlp.up_proj.weight", I, H, want);
+    require_kind(p + "mlp.down_proj.weight", H, I, want);
+    if (!q8_mode) {
+      std::size_t e = 0;
+      // Linear weights are repacked with row pitch k + 64 (same bytes per
+      // row, padding never read).
+      auto put_pitched = [&](DevBuf<std::uint16_t>& dst,
+                              const std::string& name, std::uint64_t rows,
+                              std::uint64_t cols, std::size_t ld) {
+        const char* src = read_bf16(name, {rows, cols}, &e);
+        dst.Alloc(rows * ld);
+        QEM_HIP(hipMemset(dst.p, 0, rows * ld * 2));
+        device_bytes += rows * ld * 2;
+        UploadRows(dst, 0, ld, src, rows, cols);
+      };
+      put_pitched(w.wo, p + "self_attn.o_proj.weight", H, QW, kLdQ);
+      put_pitched(w.wdown, p + "mlp.down_proj.weight", H, I, kLdI);
+      // Fused projections: exact byte copies of the three (two) matrices,
+      // stacked row-wise (row pitch k + 64).
+      w.wqkv.Alloc((QW + 2 * KW) * kLdH);
+      w.wgu.Alloc(2 * I * kLdH);
+      QEM_HIP(hipMemset(w.wqkv.p, 0, (QW + 2 * KW) * kLdH * 2));
+      QEM_HIP(hipMemset(w.wgu.p, 0, 2 * I * kLdH * 2));
+      device_bytes += (QW + 2 * KW) * kLdH * 2 + 2 * I * kLdH * 2;
+      const char* q = read_bf16(p + "self_attn.q_proj.weight", {QW, H}, &e);
+      UploadRows(w.wqkv, 0, kLdH, q, QW, H);
+      const char* kk =
+          read_bf16(p + "self_attn.k_proj.weight", {KW, H}, &e);
+      UploadRows(w.wqkv, QW, kLdH, kk, KW, H);
+      const char* vv =
+          read_bf16(p + "self_attn.v_proj.weight", {KW, H}, &e);
+      UploadRows(w.wqkv, QW + KW, kLdH, vv, KW, H);
+      const char* g = read_bf16(p + "mlp.gate_proj.weight", {I, H}, &e);
+      UploadRows(w.wgu, 0, kLdH, g, I, H);
+      const char* u = read_bf16(p + "mlp.up_proj.weight", {I, H}, &e);
+      UploadRows(w.wgu, I, kLdH, u, I, H);
+      continue;
+    }
+    // Q8-packed linears: the fused buffers hold packed block_q8_0 rows
+    // (H-packed wide), uploaded as byte rows with no pitch or padding.
+    put_q8(w.q_wo, p + "self_attn.o_proj.weight", H, QW);
+    put_q8(w.q_wdown, p + "mlp.down_proj.weight", H, I);
+    w.q_wqkv.Alloc((QW + 2 * KW) * rb_h_);
+    w.q_wgu.Alloc(2 * I * rb_h_);
+    device_bytes += (QW + 2 * KW) * rb_h_ + 2 * I * rb_h_;
+    std::size_t nq = 0;
+    const char* q = read_q8(p + "self_attn.q_proj.weight", QW, H, &nq);
+    UploadRowsQ8(w.q_wqkv, 0, rb_h_, q, QW, rb_h_);
+    const char* kk = read_q8(p + "self_attn.k_proj.weight", KW, H, &nq);
+    UploadRowsQ8(w.q_wqkv, QW, rb_h_, kk, KW, rb_h_);
+    const char* vv = read_q8(p + "self_attn.v_proj.weight", KW, H, &nq);
+    UploadRowsQ8(w.q_wqkv, QW + KW, rb_h_, vv, KW, rb_h_);
+    const char* g = read_q8(p + "mlp.gate_proj.weight", I, H, &nq);
+    UploadRowsQ8(w.q_wgu, 0, rb_h_, g, I, rb_h_);
+    const char* u = read_q8(p + "mlp.up_proj.weight", I, H, &nq);
+    UploadRowsQ8(w.q_wgu, I, rb_h_, u, I, rb_h_);
   }
   std::vector<float> inv(static_cast<std::size_t>(cfg.head_dim / 2));
   for (int i = 0; i < cfg.head_dim / 2; ++i) {
@@ -445,7 +590,10 @@ Status Engine::Impl::Forward(
       stream));
 
   Mark("start");
-  k::EmbedGather(resid.p, embed.p, d_ids.p, T, stream);
+  if (embed_q8_)
+    k::EmbedGatherQ8(resid.p, q_embed.p, rb_h_, d_ids.p, T, stream);
+  else
+    k::EmbedGather(resid.p, embed.p, d_ids.p, T, stream);
   Mark("embed");
   bool in_norm_done = false;  // the previous layer's down GEMM already wrote
                               // this layer's input norm
@@ -467,39 +615,69 @@ Status Engine::Impl::Forward(
     in_norm_done = false;
     Mark("norm");
     if (!is_trim) {
-      k::GemmQkvPrep(w.wqkv.p, xn.p, T, kLdH, kLdH, d_pos.p, w.q_norm.p,
-                     w.k_norm.p, inv_freq.p, cfg.eps, d_rso.p, d_rs.p, kf.p,
-                     vf.p, full.nkt, qf.p, d_qrs.p, stream);
+      if (wfmt_ == WeightFormat::kQ8)
+        k::GemmQkvPrepQ8(w.q_wqkv.p, xn.p, T, rb_h_, kLdH, d_pos.p, w.q_norm.p,
+                          w.k_norm.p, inv_freq.p, cfg.eps, d_rso.p, d_rs.p,
+                          kf.p, vf.p, full.nkt, qf.p, d_qrs.p, stream);
+      else
+        k::GemmQkvPrep(w.wqkv.p, xn.p, T, kLdH, kLdH, d_pos.p, w.q_norm.p,
+                        w.k_norm.p, inv_freq.p, cfg.eps, d_rso.p, d_rs.p, kf.p,
+                        vf.p, full.nkt, qf.p, d_qrs.p, stream);
       Mark("gemm_qkv");
       k::AttentionPacked(nullptr, qf.p, kf.p, vf.p, ctx.p, d_tiles.p,
                          full.ntiles, full.nkt, kLdQ, stream);
       Mark("attention");
       // resid += O projection, then the post-attention norm of the finished
       // rows into xn
-      k::GemmResidNorm(w.wo.p, ctx.p, resid.p, T, 1024, 2048, kLdQ, kLdQ,
-                       k::kLdR, d_ncnt.p, w.post_norm.p, xn.p, kLdH, cfg.eps,
-                       stream);
+      if (wfmt_ == WeightFormat::kQ8)
+        k::GemmResidNormQ8(w.q_wo.p, ctx.p, resid.p, T, 1024, 2048, rb_qw_,
+                            kLdQ, k::kLdR, d_ncnt.p, w.post_norm.p, xn.p, kLdH,
+                            cfg.eps, stream);
+      else
+        k::GemmResidNorm(w.wo.p, ctx.p, resid.p, T, 1024, 2048, kLdQ, kLdQ,
+                          k::kLdR, d_ncnt.p, w.post_norm.p, xn.p, kLdH, cfg.eps,
+                          stream);
       Mark("gemm_o");
-      k::GemmGateUpSilu(w.wgu.p, xn.p, hbuf.p, T, 3072, 1024, kLdH, kLdH, kLdI,
-                        stream);  // silu(gate) * up, bf16
+      if (wfmt_ == WeightFormat::kQ8)
+        k::GemmGateUpSiluQ8(w.q_wgu.p, xn.p, hbuf.p, T, 3072, 1024, rb_h_,
+                             kLdH, kLdI, stream);  // silu(gate) * up, bf16
+      else
+        k::GemmGateUpSilu(w.wgu.p, xn.p, hbuf.p, T, 3072, 1024, kLdH, kLdH,
+                           kLdI,
+                           stream);  // silu(gate) * up, bf16
       Mark("gemm_gate_up");
       if (l + 1 < cfg.layers) {  // resid += down projection, then the next
                                  // layer's input norm into xn
-        k::GemmResidNorm(w.wdown.p, hbuf.p, resid.p, T, 1024, 3072, kLdI, kLdI,
-                         k::kLdR, d_ncnt.p,
-                         layers[static_cast<std::size_t>(l) + 1].in_norm.p,
-                         xn.p, kLdH, cfg.eps, stream);
+        if (wfmt_ == WeightFormat::kQ8)
+          k::GemmResidNormQ8(w.q_wdown.p, hbuf.p, resid.p, T, 1024, 3072,
+                              rb_i_, kLdI, k::kLdR, d_ncnt.p,
+                              layers[static_cast<std::size_t>(l) + 1].in_norm.p,
+                              xn.p, kLdH, cfg.eps, stream);
+        else
+          k::GemmResidNorm(w.wdown.p, hbuf.p, resid.p, T, 1024, 3072, kLdI,
+                            kLdI, k::kLdR, d_ncnt.p,
+                            layers[static_cast<std::size_t>(l) + 1].in_norm.p,
+                            xn.p, kLdH, cfg.eps, stream);
         in_norm_done = true;
       } else {
-        k::GemmResid(w.wdown.p, hbuf.p, resid.p, T, 1024, 3072, kLdI, kLdI,
-                     k::kLdR, stream);  // resid += down projection
+        if (wfmt_ == WeightFormat::kQ8)
+          k::GemmResidQ8(w.q_wdown.p, hbuf.p, resid.p, T, 1024, 3072, rb_i_,
+                          kLdI, k::kLdR,
+                          stream);  // resid += down projection
+        else
+          k::GemmResid(w.wdown.p, hbuf.p, resid.p, T, 1024, 3072, kLdI, kLdI,
+                       k::kLdR, stream);  // resid += down projection
       }
       Mark("gemm_down");
     } else {
       // Last layer: K and V for every token, everything else for each input's
       // last row only.
-      k::Gemm(w.wqkv.p + static_cast<std::size_t>(2048) * kLdH, xn.p, wide.p, T,
-              2048, 1024, kLdH, kLdH, 2048, stream);
+      if (wfmt_ == WeightFormat::kQ8)
+        k::GemmQ8(w.q_wqkv.p + static_cast<std::size_t>(2048) * rb_h_, xn.p,
+                   wide.p, T, 2048, 1024, rb_h_, kLdH, 2048, stream);
+      else
+        k::Gemm(w.wqkv.p + static_cast<std::size_t>(2048) * kLdH, xn.p, wide.p,
+                 T, 2048, 1024, kLdH, kLdH, 2048, stream);
       Mark("gemm_qkv");
       QEM_HIP(hipMemsetAsync(
           kf.p, 0, static_cast<std::size_t>(trim.nkt) * 8 * 8 * 256 * 2,
@@ -517,23 +695,42 @@ Status Engine::Impl::Forward(
       // Q of the P last rows through the same fused epilogue as the other
       // layers (rows own no K/V slots here), so the Q bits are those of an
       // untrimmed layer.
-      k::GemmQkvPrep(w.wqkv.p, xq.p, P, kLdH, kLdH, d_tilepos.p, w.q_norm.p,
-                     w.k_norm.p, inv_freq.p, cfg.eps, d_zeros.p, d_rs2.p, kf.p,
-                     vf.p, trim.nkt, qf.p, d_qrs2.p, stream);
+      if (wfmt_ == WeightFormat::kQ8)
+        k::GemmQkvPrepQ8(w.q_wqkv.p, xq.p, P, rb_h_, kLdH, d_tilepos.p,
+                          w.q_norm.p, w.k_norm.p, inv_freq.p, cfg.eps,
+                          d_zeros.p, d_rs2.p, kf.p, vf.p, trim.nkt, qf.p,
+                          d_qrs2.p, stream);
+      else
+        k::GemmQkvPrep(w.wqkv.p, xq.p, P, kLdH, kLdH, d_tilepos.p, w.q_norm.p,
+                        w.k_norm.p, inv_freq.p, cfg.eps, d_zeros.p, d_rs2.p,
+                        kf.p, vf.p, trim.nkt, qf.p, d_qrs2.p, stream);
       Mark("gemm_qkv");
       k::AttentionPacked(nullptr, qf.p, kf.p, vf.p, ctx.p, d_tiles2.p,
                          trim.ntiles, trim.nkt, kLdQ, stream);
       Mark("attention");
-      k::Gemm(w.wo.p, ctx.p, obuf.p, P, 1024, 2048, kLdQ, kLdQ, 1024, stream);
+      if (wfmt_ == WeightFormat::kQ8)
+        k::GemmQ8(w.q_wo.p, ctx.p, obuf.p, P, 1024, 2048, rb_qw_, kLdQ, 1024,
+                   stream);
+      else
+        k::Gemm(w.wo.p, ctx.p, obuf.p, P, 1024, 2048, kLdQ, kLdQ, 1024,
+                 stream);
       Mark("gemm_o");
       k::AddNorm(resid.p, d_last.p, obuf.p, w.post_norm.p, xn.p, kLdH, P,
                  cfg.eps, stream);
       Mark("norm");
-      k::GemmGateUpSilu(w.wgu.p, xn.p, hbuf.p, P, 3072, 1024, kLdH, kLdH, kLdI,
-                        stream);
+      if (wfmt_ == WeightFormat::kQ8)
+        k::GemmGateUpSiluQ8(w.q_wgu.p, xn.p, hbuf.p, P, 3072, 1024, rb_h_,
+                             kLdH, kLdI, stream);
+      else
+        k::GemmGateUpSilu(w.wgu.p, xn.p, hbuf.p, P, 3072, 1024, kLdH, kLdH,
+                           kLdI, stream);
       Mark("gemm_gate_up");
-      k::Gemm(w.wdown.p, hbuf.p, obuf.p, P, 1024, 3072, kLdI, kLdI, 1024,
-              stream);
+      if (wfmt_ == WeightFormat::kQ8)
+        k::GemmQ8(w.q_wdown.p, hbuf.p, obuf.p, P, 1024, 3072, rb_i_, kLdI,
+                   1024, stream);
+      else
+        k::Gemm(w.wdown.p, hbuf.p, obuf.p, P, 1024, 3072, kLdI, kLdI, 1024,
+                 stream);
       Mark("gemm_down");
       delta = obuf.p;  // indexed by input
     }
@@ -546,10 +743,15 @@ Status Engine::Impl::Forward(
   // the head; every other layer has already added its projections to resid.
   // The Head kernel writes the fp32 final-normed hidden row per input; the
   // two head dots are computed but ignored by the embedding path.
-  k::Head(resid.p, d_last.p, delta, final_norm.p,
-          embed.p + static_cast<std::size_t>(kYes) * 1024,
-          embed.p + static_cast<std::size_t>(kNo) * 1024, d_lyes.p, d_lno.p,
-          d_margin.p, d_hidden.p, P, cfg.eps, stream);
+  if (embed_q8_)
+    k::HeadQ8(resid.p, d_last.p, delta, final_norm.p, q_embed.p, rb_h_, kYes,
+              kNo, d_lyes.p, d_lno.p, d_margin.p, d_hidden.p, P, cfg.eps,
+              stream);
+  else
+    k::Head(resid.p, d_last.p, delta, final_norm.p,
+            embed.p + static_cast<std::size_t>(kYes) * 1024,
+            embed.p + static_cast<std::size_t>(kNo) * 1024, d_lyes.p, d_lno.p,
+            d_margin.p, d_hidden.p, P, cfg.eps, stream);
   Mark("head");
   QEM_HIP(hipMemcpyAsync(hidden, d_hidden.p,
                          static_cast<std::size_t>(P) * 1024 * 4,

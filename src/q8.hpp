@@ -1,5 +1,7 @@
 // Q8_0 block geometry and host-side format conversions for the
-// Qwen3-Embedding extension (host only; no GPU code).
+// Qwen3-Embedding extension (host and device; this header is included from
+// both the host loader/tests and the HIP kernels, so the decode below must
+// stay portable).
 //
 // Q8 weights arrive only through the official GGUF artifact
 // (Qwen/Qwen3-Embedding-0.6B-GGUF): each packed row holds, per 32-element
@@ -11,6 +13,15 @@
 // with the same arithmetic (see src/hip/rr_gemm.hpp), so the weights stay
 // packed in device memory. All linear K here (1024/2048/3072) are multiples
 // of 32.
+//
+// The scale is fp16, not bf16: their exponents overlap in the top bits, so
+// reading d as bf16 does not merely lose precision, it collapses true
+// scales of order 1e-4 to 1e-2 toward 1e-27, every linear underflows to
+// exactly zero, and the model returns the same constant vector for every
+// input. The shared Q8ScaleToFp32/Q8DequantValue below are the single
+// source of truth for that decode: the device kernels call them, and the
+// host test checks them against the oracle, so a wrong scale type fails the
+// test.
 //
 // The GGUF file stores norms as F32 and (for the f16 artifact) linears as
 // F16; the device holds BF16. F32ToBf16Bits converts them on the host at
@@ -25,6 +36,15 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+
+// The shared decode must be callable from device code (the GEMM staging
+// and the embedding/head kernels) and from the host test. Plain inline
+// compiles on the host; the HIP device pass needs the attributes.
+#if defined(__HIP__) || defined(__CUDACC__)
+#define GUFO_QWEN3_EMBEDDING_Q8_HD __host__ __device__
+#else
+#define GUFO_QWEN3_EMBEDDING_Q8_HD
+#endif
 
 namespace gufo::models::qwen3_embedding::q8 {
 
@@ -82,6 +102,39 @@ static_assert(sizeof(::gufo::quant::block_q8_0) == kBlockBytes,
   float out = 0.0F;
   std::memcpy(&out, &f, 4);
   return out;
+}
+
+// Exact fp16-bits -> fp32 without type punning, so it compiles for the
+// device pass too. Every result is an exactly representable fp32 value
+// produced by exact operations: (1 + mant/1024) needs 11 significant bits,
+// the power of two scales exactly, and subnormals are mant * 2^-24. The
+// host test checks this against Fp16BitsToFp32 over all 65536 patterns.
+[[nodiscard]] GUFO_QWEN3_EMBEDDING_Q8_HD inline float Q8ScaleToFp32(
+    std::uint16_t h) {
+  const std::uint32_t u = h;
+  const float sign = (u & 0x8000U) ? -1.0F : 1.0F;
+  const std::uint32_t exp = (u >> 10) & 0x1FU;
+  const std::uint32_t mant = u & 0x03FFU;
+  if (exp == 0U)
+    return sign * static_cast<float>(mant) * 5.960464477539063e-08F;
+  if (exp == 0x1FU) {
+    // Matches Fp16BitsToFp32, which folds every all-exponent pattern,
+    // NaN payloads included, to infinity. Scales never land here.
+    return sign * __builtin_huge_valf();
+  }
+  const float m = 1.0F + static_cast<float>(mant) * 0.0009765625F;
+  const int e = static_cast<int>(exp) - 15;
+  const float scale = e >= 0 ? static_cast<float>(1U << e)
+                             : 1.0F / static_cast<float>(1U << -e);
+  return sign * m * scale;
+}
+
+// The block_q8_0 element value both the device kernels and the host test
+// decode: fp32(d) * qs[i], d read as fp16. Reading d as bf16 instead does
+// not cost a little precision; it zeroes every weight (see above).
+[[nodiscard]] GUFO_QWEN3_EMBEDDING_Q8_HD inline float Q8DequantValue(
+    std::uint16_t d_bits, std::int8_t q) {
+  return Q8ScaleToFp32(d_bits) * static_cast<float>(q);
 }
 
 // Portable fp32 -> bf16 bits, round-to-nearest-even. Converts the GGUF

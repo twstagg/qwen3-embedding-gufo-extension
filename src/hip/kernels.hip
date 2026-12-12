@@ -20,6 +20,7 @@
 #include "src/hip/rr_attn.hpp"
 #include "src/hip/rr_gemm.hpp"
 #include "src/hip/rr_kvprep.hpp"
+#include "src/q8.hpp"
 
 namespace gufo::models::qwen3_embedding::k {
 namespace {
@@ -35,19 +36,16 @@ __device__ __forceinline__ float Bf2F(std::uint16_t b) {
   return __uint_as_float(static_cast<std::uint32_t>(b) << 16);
 }
 
-// Q8_0 block value: fp32(d) * qs[i], the same decode formula as
-// gufo::quant::DequantizeQ8_0 and gufo::hip::DecodeQuantSub16's Q8_0 branch.
-// The scale d is an fp16 (GGML block_q8_0); reading its bits as bf16
-// collapses every scale toward zero, nulls every linear output, and leaves
-// the residual stream equal to the embedding rows, so every input served
-// the same vector. `row` points at a packed embedding/weight row; `idx` is
-// the logical K.
+// Q8_0 block value through the shared decode: fp32(d) * qs[i] with d read
+// as fp16 (see src/q8.hpp; a bf16 read collapses every scale toward zero
+// and serves the same constant vector for every input). `row` points at a
+// packed embedding/weight row; `idx` is the logical K.
 __device__ __forceinline__ float Q8Dequant(const std::uint8_t* row, int idx) {
   const std::uint8_t* blk = row + (idx >> 5) * 34;
   std::uint16_t d_bits = 0;
   __builtin_memcpy(&d_bits, blk, 2);
   const std::int8_t q = static_cast<std::int8_t>(blk[2 + (idx & 31)]);
-  return __half2float(__ushort_as_half(d_bits)) * static_cast<float>(q);
+  return q8::Q8DequantValue(d_bits, q);
 }
 
 // Fixed-order sum over a 256-thread block (8 waves): xor butterfly in each

@@ -32,6 +32,7 @@
 #include <stdexcept>
 
 #include "src/hip/rr_rope.hpp"
+#include "src/q8.hpp"
 namespace gufo::models::qwen3_embedding::rr {
 namespace gemm_detail {
 using v16s = __attribute__((__vector_size__(16 * sizeof(short)))) short;
@@ -710,7 +711,7 @@ __launch_bounds__(WF * WT * 32) __global__ void Gemm2KernelQ8(
   do {                                                                      \
     const uint16_t d_bits = static_cast<uint16_t>(qb_raw[0] |               \
                                                   (qb_raw[1] << 8));        \
-    const float d = __half2float(__ushort_as_half(d_bits));                 \
+    const float d = q8::Q8ScaleToFp32(d_bits);                              \
     _Pragma("unroll") for (int i = 0; i < 32; ++i) {                       \
       const float wv = d * static_cast<float>(                             \
                                  static_cast<int8_t>(qb_raw[2 + i]));       \

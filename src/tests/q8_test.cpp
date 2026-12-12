@@ -4,7 +4,11 @@
 // oracle (gufo::quant::DequantizeQ8_0 / DotProductQ8_0, the same decode
 // formula the device GEMM implements in-kernel): a hand-packed Q8_0 row
 // must dequantize through the oracle to the manual d*q values and the dot
-// product must match. A synthetic in-memory GGUF file exercises the exact
+// product must match. The shared Q8ScaleToFp32/Q8DequantValue decode the
+// device kernels call is checked against the same oracle here, bit-exact
+// over all 65536 scale patterns plus real artifact scales: a bf16 misread
+// of the scale fails these assertions with no accelerator involved.
+// A synthetic in-memory GGUF file exercises the exact
 // reader the loader uses (gufo::core::GgufReader::OpenMemory): tensor
 // enumeration, GGML types, dimensions, byte counts and mapped payload
 // bytes. The BF16/F32 host converters the GGUF loader needs are checked
@@ -139,6 +143,43 @@ int main() {
   Expect(q8::F32ToBf16Bits(q8::Fp16BitsToFp32(0x3C00)) == 0x3F80,
          "f16 0x3C00 converts to bf16 0x3F80");
 
+// Shared device/host scale decode: Q8ScaleToFp32 must read the scale as
+// fp16. A bf16 read collapses order-1e-2 scales toward 1e-27 and nulls the
+// whole forward (every linear underflows to exact zero); every assertion
+// below fails deterministically on that misread, with no accelerator
+// involved.
+  Expect(q8::Q8ScaleToFp32(0x3C00) == 1.0F,
+         "shared scale decode: fp16 0x3C00 is 1.0f");
+  Expect(q8::Q8ScaleToFp32(0xC000) == -2.0F,
+         "shared scale decode: fp16 0xC000 is -2.0f");
+  Expect(Near(q8::Q8ScaleToFp32(0x139F), 9.3030930e-04F, 1e-9F),
+         "shared scale decode: fp16 0x139f is 9.3030930e-04");
+  Expect(Near(q8::Q8ScaleToFp32(0x0CB1), 2.8634071e-04F, 1e-9F),
+         "shared scale decode: fp16 0x0cb1 is 2.8634071e-04");
+  Expect(q8::Q8DequantValue(0x3C00, 100) == 100.0F,
+         "shared element decode: 0x3C00 * 100 is 100.0f");
+  Expect(q8::Q8DequantValue(0x3C00, -16) == -16.0F,
+         "shared element decode: 0x3C00 * -16 is -16.0f");
+  // Exhaustive agreement with the fp16 oracle over all 65536 patterns;
+  // subnormals are pinned to their exact mant * 2^-24 separately.
+  bool scale_oracle_ok = true;
+  for (std::uint32_t h = 0; h < 0x10000U; ++h) {
+    const std::uint16_t bits = static_cast<std::uint16_t>(h);
+    const std::uint32_t exp = (h >> 10) & 0x1FU;
+    const std::uint32_t mant = h & 0x03FFU;
+    const float got = q8::Q8ScaleToFp32(bits);
+    if (exp == 0U && mant != 0U) {
+      const float want = ((h & 0x8000U) ? -1.0F : 1.0F) *
+                         static_cast<float>(mant) * 5.960464477539063e-08F;
+      if (got != want)
+        scale_oracle_ok = false;
+    } else if (got != q8::Fp16BitsToFp32(bits)) {
+      scale_oracle_ok = false;
+    }
+  }
+  Expect(scale_oracle_ok,
+         "shared scale decode matches the fp16 oracle on all patterns");
+
   // Packed geometry: the exact widths the loader uploads.
   Expect(q8::PackedRowBytes(1024) == 1088, "K=1024 packs to 1088 bytes/row");
   Expect(q8::PackedRowBytes(2048) == 2176, "K=2048 packs to 2176 bytes/row");
@@ -188,6 +229,17 @@ int main() {
       decode_ok = false;
   }
   Expect(decode_ok, "gufo DequantizeQ8_0 matches manual d*q on our packing");
+  // The shared element decode agrees with the oracle on the same bytes:
+  // this is the exact expression both device kernels evaluate.
+  bool shared_decode_ok = true;
+  for (int i = 0; i < 32; ++i) {
+    const float want = q8::Q8DequantValue(
+        scale, static_cast<std::int8_t>(packed[2 + i]));
+    if (!Near(oracle[i], want, 1e-7F))
+      shared_decode_ok = false;
+  }
+  Expect(shared_decode_ok,
+         "shared Q8DequantValue matches the oracle on our packing");
 
   // Oracle dot product against the manual dot over the same bytes.
   std::vector<float> x(32);

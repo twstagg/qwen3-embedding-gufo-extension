@@ -34,15 +34,23 @@ and the public `gufo::qwen_family` tokenizer library).
 ## Weight files
 
 `Qwen/Qwen3-Embedding-0.6B` at revision
-`97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3`, installed with:
+`97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3` and `Qwen/Qwen3-Embedding-0.6B-GGUF`
+at revision `370f27d7550e0def9b39c1f16d3fbaa13aa67728`, installed with:
 
 ```sh
 gufo model install qwen3-embedding-0.6b
+gufo model install qwen3-embedding-0.6b-q8_0
+gufo model install qwen3-embedding-0.6b-f16
 ```
 
-Only the single-file BF16 `model.safetensors` plus its tokenizer and
-sentence-transformers files are supported (pinned in `models.lock.json`).
-Weights carry their own license (Apache-2.0); they are never bundled here.
+The BF16 `model.safetensors` plus its tokenizer and sentence-transformers
+files is the default (`qwen3-embedding-0.6b`, ten files, 1207470234 bytes);
+the official Q8_0 GGUF (`Qwen3-Embedding-0.6B-Q8_0.gguf`, one file,
+639150592 bytes) and F16 GGUF (`Qwen3-Embedding-0.6B-f16.gguf`, one file,
+1197629632 bytes) are opt-in single-file ids with tokenizer from GGUF
+metadata (see `docs/qwen3-embedding-0.6b.md`); the BF16 file stays the
+default. Weights carry their own license (Apache-2.0); they are never bundled
+here.
 
 ## Build
 
@@ -68,6 +76,7 @@ a skip is not a pass. See [docs/QUALITY.md](docs/QUALITY.md#not-covered).
 
 ## Release history
 
+- `0.2.0`: single-file GGUF ids with tokenizer from GGUF metadata. `qwen3-embedding-0.6b-q8_0` installs only `Qwen3-Embedding-0.6B-Q8_0.gguf` (639150592 bytes) and new `qwen3-embedding-0.6b-f16` installs only `Qwen3-Embedding-0.6B-f16.gguf` (1197629632 bytes); the loader reads shape and tokenizer from the GGUF, relying on the engine's `QwenTokenizer::CreateFromGguf` with the `qwen2` mapping from gufo-org/gufo#1970. Mixed `model.safetensors` plus `.gguf` still fails naming both files, and the loader logs format, path and device bytes. Serving page lists artifact size and file count only; unreproduced 21 versus 22 token and 0.9916 cosine claims removed after CPU check showed 22 versus 22 identical ids.
 - `0.1.0`: initial revision. Built against `9594b1cc`, recorded in `flake.nix`,
   which predates gufo-org/gufo#1777, so it is released against an engine that
   cannot yet serve this checkpoint until that change lands. Four float32 goldens

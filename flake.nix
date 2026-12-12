@@ -75,10 +75,16 @@
         # Host-only compile-and-run gate against the pinned Gufo: configures
         # Gufo's cpu-test shape (BUILD_TESTING=ON, ENGINE_ENABLE_HIP=OFF) with
         # this extension selected via GUFO_EXTENSION_DIRS, builds only the
-        # host probe test target, and runs it through CTest. A Gufo update
-        # that breaks the extension's host code fails here, which the
-        # manifest check above cannot catch. The HIP golden test needs a GPU
-        # and stays on hardware; only qwen3_embedding_probe_test runs here.
+        # host test targets (probe, Q8 packing, GGUF offsets, weight selection
+        # and install set), and runs
+        # them through CTest. A Gufo update that breaks the extension's host
+        # code fails here, which the manifest check above cannot catch. The
+        # HIP golden test needs a GPU and stays on hardware; only
+        # qwen3_embedding_probe, qwen3_embedding_q8,
+        # qwen3_embedding_ggf_offsets, qwen3_embedding_weights and
+        # qwen3_embedding_install_set run here
+        # (the offsets test skips
+        # without the 639 MB official artifact).
         #
         # Toolchain note: Gufo pins its own nixpkgs and Rust toolchain for
         # its hosted checks. This derivation reuses Gufo's prebuilt XRT (which
@@ -132,10 +138,10 @@
               -DGUFO_EXTENSIONS=qwen3_embedding \
               -DGUFO_EXTENSION_DIRS="${self}"
             cmake --build "$TMPDIR/build" \
-              --target qwen3_embedding_probe_test \
+              --target qwen3_embedding_probe_test qwen3_embedding_q8_test qwen3_embedding_gguf_offsets_test qwen3_embedding_weights_test qwen3_embedding_install_set_test \
               --parallel "$NIX_BUILD_CORES"
             ctest --test-dir "$TMPDIR/build" \
-              -R '^qwen3_embedding\.probe$' --output-on-failure
+              -R '^qwen3_embedding\.(probe|q8|ggf_offsets|weights|install_set)$' --output-on-failure
             touch "$out"
           '';
       };

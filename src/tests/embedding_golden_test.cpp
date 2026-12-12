@@ -12,11 +12,11 @@
 // The fixture stores each case as pieces: the `prompt_name` reply from the
 // `prompts` table plus the raw `input`. The test encodes each non-empty
 // piece on its own and concatenates the id streams, exactly the route the
-// server runner takes, then appends the pooling EOS. Encoding the
-// pre-concatenated prompt+input string as one piece is NOT equivalent: BPE
-// merges across the boundary on "Query:Explain gravity" (21 vs 22 tokens)
-// and drops that query to 0.9916 cosine against the reference, so callers
-// must send the raw input with `prompt_name`, never pre-concatenated text.
+// server runner takes, then appends the pooling EOS. CPU check with
+// transformers 5.27.1 on the pinned revision shows the pieces route and the
+// pre-concatenated prompt+input string both encode `Query:Explain gravity`
+// to 22 tokens with identical ids, so no merge was observed; the pieces route
+// is kept because it reproduces the reference ids exactly.
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>

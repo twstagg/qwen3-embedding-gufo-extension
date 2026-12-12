@@ -33,12 +33,13 @@ Send the raw input and select the prompt with `"prompt_name": "query"` (or run
 the server with `--default-prompt-name query`); send documents raw with no
 prompt. Do not pre-concatenate the instruction into the input string. The
 service keeps the prompt prefix and the input as separate parts and the runner
-encodes each part on its own, so BPE never merges across the boundary. Encoding
-the pre-concatenated `{prompt}{input}` string as one piece merges one pair on
-`Query:Explain gravity` (21 vs 22 tokens) and drops that query to 0.9916
-cosine against the reference, which fails the gate below. The golden fixture
-stores the pieces (`prompt_name` plus `input`) and the test drives that same
-route; there is no single-string `full_text` in the fixture.
+encodes each part on its own. CPU check with transformers 5.27.1 on the pinned
+revision shows the pieces route and the pre-concatenated `{prompt}{input}`
+string both encode `Query:Explain gravity` to 22 tokens with identical ids, so
+no merge was observed here; the pieces route is kept because it reproduces the
+reference ids exactly. The golden fixture stores the pieces (`prompt_name` plus
+`input`) and the test drives that same route; there is no single-string
+`full_text` in the fixture.
 
 ## Tolerance
 
@@ -62,6 +63,58 @@ query-1 0.991228, doc-0 0.999624, doc-1 0.999561 (gufo BF16 0.999990,
 0.999988, 0.999989, 0.999980 for comparison). Query-1 sits about an order of
 magnitude further from the reference, which a single quantized run cannot
 settle into a claim about either engine overall.
+
+## Q8-quantized weights
+
+The quantized checkpoint is the official GGUF artifact
+(`Qwen/Qwen3-Embedding-0.6B-GGUF`, file `Qwen3-Embedding-0.6B-Q8_0.gguf`,
+639,150,592 bytes), installed as `qwen3-embedding-0.6b-q8_0` installing only
+the GGUF file; the tokenizer comes from the GGUF metadata. It does not claim
+BF16 parity and is not held to the 0.9999 gate above. There is no bespoke
+packed container and no converter: Q8_0 loads only from the official GGUF
+file, BF16 only from the official `model.safetensors`. Measured on CPU with torch `2.15.0+cpu` and
+transformers `5.27.1`, dequantizing from the GGUF file bytes (block_q8_0
+d*q, F32 norms as stored) and running the same four fixture sequences
+(ids plus pooling EOS, last-token L2-normalized) against the committed
+float32 goldens:
+
+| scope | query-0 | query-1 | doc-0 | doc-1 | worst |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| official Q8_0.gguf (linears plus embedding Q8_0, norms F32) | 0.99966427 | 0.99960537 | 0.99962654 | 0.99956323 | 0.99956323 |
+
+The derived gate for the quantized path is per-vector cosine at or above
+0.9995: 6.3e-05 below the measured worst 0.99956323 (n=4), and well above
+the llama.cpp reference-server query-1 outlier. The BF16 gate stays
+exactly 0.9999; a Q8 run must never be reported against it. The Q8 numbers
+above are CPU measurements of the quantization effect.
+
+On-device accuracy measured on `gfx1151` by the orchestrator, per-vector
+cosine against the same float32 reference goldens:
+
+| scope | query-0 | query-1 | doc-0 | doc-1 | worst |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| official Q8_0.gguf on `gfx1151` (linears plus embedding Q8_0, norms F32) | 0.99964903 | 0.99956583 | 0.99961953 | 0.99956075 | 0.99956075 |
+
+Worst 0.99956075 against the 0.9995 gate. Device accuracy and residency are
+now measured; device decoder bit-equality against the CPU oracle is still
+not asserted anywhere.
+
+Residency by system memory accounting with the role stopped and started:
+0.99 GB quantized against 1.59 GB BF16. The loader's own accounting
+predicted 0.60 GB of weights plus fixed overhead.
+
+Provenance: the pinned sha256 for `Qwen3-Embedding-0.6B-Q8_0.gguf` is
+self-attested by whoever produced the file and is not independently
+confirmed by any check in this repo, and the quantizer toolchain revision
+that produced the upstream artifact is not recorded.
+
+The official f16 GGUF artifact (`Qwen3-Embedding-0.6B-f16.gguf`) on the
+same CPU rig against the same goldens measures 1.00000000 on all four
+cases (raw worst 0.9999999999). It ships as `qwen3-embedding-0.6b-f16` (one
+file, 1197629632 bytes) through the same unanimous-precision check, full
+precision like BF16 with single-file convenience; the served precisions are
+BF16 (the default), Q8_0 and F16 (both opt-in single-file). The loader also
+accepts an all-F16 GGUF file through the same unanimous-precision check.
 
 ## Goldens
 

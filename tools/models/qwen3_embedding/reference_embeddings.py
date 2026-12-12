@@ -4,8 +4,10 @@
 Runs Qwen/Qwen3-Embedding-0.6B through sentence-transformers on the CPU and
 writes, for each probe text, the token ids and the 1,024-dimensional embedding.
 Token ids are the pieces route: the prompt prefix and the input encoded
-separately and concatenated, exactly what the server runner does. Encoding
-the pre-concatenated string as one piece is not equivalent (see below).
+separately and concatenated, exactly what the server runner does. CPU check
+with transformers 5.27.1 on the pinned revision shows both routes encode to
+the same ids (no merge observed); the pieces route is kept because it
+reproduces the reference ids exactly.
 
   python3 tools/models/qwen3_embedding/reference_embeddings.py \
       --model models/qwen3-embedding-0.6b \
@@ -81,11 +83,11 @@ def main():
     tok = model.tokenizer
 
     # The server keeps the prompt prefix and the input as separate parts and
-    # the runner encodes each part on its own: BPE must not merge across the
-    # prompt/input boundary. Encode the pieces the same way here, so the
-    # fixture ids are the pieces route by construction. Encoding the
-    # pre-concatenated string as one piece merges one pair on
-    # "Query:Explain gravity" (21 vs 22 tokens).
+    # the runner encodes each part on its own. Encode the pieces the same way
+    # here, so the fixture ids are the pieces route by construction. CPU check
+    # with transformers 5.27.1 on the pinned revision shows both the pieces
+    # route and the pre-concatenated string encode `Query:Explain gravity` to
+    # 22 tokens with identical ids, so no merge was observed.
     def piece_ids(text):
         return tok(text, padding=False, truncation=False,
                    add_special_tokens=False)["input_ids"]
@@ -151,10 +153,11 @@ def main():
                 "add_special_tokens=false. The served sequence appends the "
                 "pooling <|endoftext|> after these ids. Callers must send "
                 "the raw input with prompt_name (or the server default "
-                "prompt); pre-concatenating the prompt and input into one "
-                "string merges one BPE pair on 'Query:Explain gravity' "
-                "(21 vs 22 tokens) and drops that query to 0.9916 cosine "
-                "against this reference."),
+                "prompt); CPU check with transformers 5.27.1 on the pinned "
+                "revision shows both routes encode 'Query:Explain gravity' "
+                "to 22 tokens with identical ids, so no merge was observed; "
+                "the pieces route is kept because it reproduces the reference "
+                "ids exactly."),
             "inputs": {"queries": QUERIES_RAW, "documents": DOCUMENTS_RAW},
             "cases": cases,
         }, handle, ensure_ascii=False, separators=(",", ":"))

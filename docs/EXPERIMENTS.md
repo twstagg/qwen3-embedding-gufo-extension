@@ -21,10 +21,11 @@ Decisions behind the definition and forward.
 - **Prompt prefix and input encoded as separate pieces.** The service keeps
   the resolved prompt and the input as separate text parts, and the runner
   encodes each part on its own before concatenating the id streams, matching
-  the sentence-transformers reference. Encoding the pre-concatenated string
-  as one piece merges one BPE pair on `Query:Explain gravity` (21 vs 22
-  tokens) and drops that query to 0.9916 cosine, so the pieces route is the
-  only supported one (see [QUALITY.md](QUALITY.md#caller-convention)).
+  the sentence-transformers reference. CPU check with transformers 5.27.1 on
+  the pinned revision shows both the pieces route and the pre-concatenated
+  string encode `Query:Explain gravity` to 22 tokens with identical ids, so no
+  merge was observed; the pieces route is kept because it reproduces the
+  reference ids exactly (see [QUALITY.md](QUALITY.md#caller-convention)).
 - **HIP forward on the reranker backbone.** Same 28-layer GEMM and attention
   path with a last-token pooling head and host-side L2 normalisation. Bare
   tensor names match the embedding checkpoint, and the runner appends the

@@ -57,6 +57,19 @@ public:
   [[nodiscard]] const std::map<std::string, double>& Profile() const;
   void ResetProfile();
   [[nodiscard]] std::size_t DeviceBytes() const;
+  // Active weight artifact selected at load: full path to `model.safetensors`
+  // or the single `.gguf` file. The served model name stays
+  // `qwen3-embedding-0.6b` (precision is not part of the consumer contract),
+  // so this path plus the format below are the load-time precision signal.
+  [[nodiscard]] std::string WeightPath() const;
+  // Active linear weight format: "bf16" for the safetensors checkpoint (and
+  // for an all-F16 GGUF, whose weights convert to BF16 at load) or "q8_0"
+  // for the quantized GGUF path. A GGUF-only directory reports the quantized
+  // format.
+  [[nodiscard]] std::string WeightFormatName() const;
+  // Embedding table format: "q8_0" when the GGUF carries a quantized
+  // embedding, otherwise "bf16".
+  [[nodiscard]] std::string EmbeddingFormatName() const;
 
 private:
   struct Impl;

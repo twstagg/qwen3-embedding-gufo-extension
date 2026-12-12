@@ -53,6 +53,12 @@
       ],
       "role": "test"
     },
+    "qwen3_embedding_weights_test": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    },
     "qwen3_embedding_embedding_golden_test": {
       "requires": [
         "hip",

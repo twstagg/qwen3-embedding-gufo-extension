@@ -82,12 +82,30 @@ float32 goldens:
 | official Q8_0.gguf (linears plus embedding Q8_0, norms F32) | 0.99966427 | 0.99960537 | 0.99962654 | 0.99956323 | 0.99956323 |
 
 The derived gate for the quantized path is per-vector cosine at or above
-0.9995: below the measured worst 0.99956323 with margin, and well above
+0.9995: 6.3e-05 below the measured worst 0.99956323 (n=4), and well above
 the llama.cpp reference-server query-1 outlier. The BF16 gate stays
 exactly 0.9999; a Q8 run must never be reported against it. The Q8 numbers
-above are CPU measurements of the quantization effect; on-device Q8
-serving and residency were not measured here (no `gfx1151` device on the
-measuring host).
+above are CPU measurements of the quantization effect.
+
+On-device accuracy measured on `gfx1151` by the orchestrator, per-vector
+cosine against the same float32 reference goldens:
+
+| scope | query-0 | query-1 | doc-0 | doc-1 | worst |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| official Q8_0.gguf on `gfx1151` (linears plus embedding Q8_0, norms F32) | 0.99964903 | 0.99956583 | 0.99961953 | 0.99956075 | 0.99956075 |
+
+Worst 0.99956075 against the 0.9995 gate. Device accuracy and residency are
+now measured; device decoder bit-equality against the CPU oracle is still
+not asserted anywhere.
+
+Residency by system memory accounting with the role stopped and started:
+0.99 GB quantized against 1.59 GB BF16. The loader's own accounting
+predicted 0.60 GB of weights plus fixed overhead.
+
+Provenance: the pinned sha256 for `Qwen3-Embedding-0.6B-Q8_0.gguf` is
+self-attested by whoever produced the file and is not independently
+confirmed by any check in this repo, and the quantizer toolchain revision
+that produced the upstream artifact is not recorded.
 
 The official f16 GGUF artifact (`Qwen3-Embedding-0.6B-f16.gguf`) on the
 same CPU rig against the same goldens measures 1.00000000 on all four

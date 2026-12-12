@@ -20,14 +20,30 @@ gufo model install qwen3-embedding-0.6b-q8_0
 gufo serve embedding --model qwen3-embedding-0.6b-q8_0
 ```
 
-The engine detects each linear tensor's GGML type, keeps Q8_0 weights
+The engine detects each linear tensor's GGML type, keeps quantized Q8_0 weights
 packed on the device, and decodes them in-kernel. The GGUF file stores
-norms as F32 and converts them to BF16 at load. A mixed or unknown
-precision set is a hard error, never a silent conversion. There is no
+norms as F32 and converts them to BF16 at load, as do F16 weights; no
+quantized weight is expanded to BF16. A mixed or unknown
+precision set is a hard error, never a silent conversion. A directory
+holding both `model.safetensors` and a `.gguf` file fails to load with an
+error naming both files: remove one format and keep the other. There is no
 bespoke packed-safetensors container and no converter: Q8 loads only from
 the official GGUF file, BF16 only from the official `model.safetensors`.
-Q8 vectors are close to, but not at, BF16 parity: see the
-[quality report](QUALITY.md#q8-quantized-weights) for the measured gates.
+
+Validation: BF16 holds the 0.9999 per-vector cosine gate (measured worst
+0.999980, n=4); Q8 holds the 0.9995 gate (CPU worst 0.99956323, on-device
+`gfx1151` worst 0.99956075, n=4; 6.3e-05 below the CPU worst). Residency by
+system memory accounting is 0.99 GB quantized against 1.59 GB BF16. Full
+tables are in the [quality report](QUALITY.md#q8-quantized-weights); device
+decoder bit-equality against the CPU oracle is not asserted. The served
+model name stays `qwen3-embedding-0.6b` in both precisions; the container
+log records the active format, artifact path and loader-accounted
+device bytes at load.
+
+Provenance: the pinned sha256 for `Qwen3-Embedding-0.6B-Q8_0.gguf` is
+self-attested by whoever produced the file and is not independently
+confirmed by any check in this repo, and the quantizer toolchain revision
+that produced the upstream artifact is not recorded.
 
 ## Run
 

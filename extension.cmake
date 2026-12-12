@@ -64,6 +64,17 @@ gufo_extension_target(
   LINK_LIBRARIES gufo_qwen3_embedding gufo_ext_runtime gufo_ext_core gufo::qwen_family
 )
 
+# Host-only test for weight artifact selection (no GPU, no model files):
+# the same selector Engine::Impl::LoadWeights uses. A mixed directory
+# (model.safetensors plus a .gguf) must fail with an error naming both files
+# and stating which to remove; a GGUF-only directory must report the
+# quantized (gguf) format.
+gufo_extension_target(
+  NAME qwen3_embedding_weights_test
+  SOURCES src/tests/weights_test.cpp
+  LINK_LIBRARIES gufo_qwen3_embedding
+)
+
 gufo_extension_target(
   NAME qwen3_embedding_embedding_golden_test
   SOURCES src/tests/embedding_golden_test.cpp
@@ -90,6 +101,11 @@ if(TARGET qwen3_embedding_gguf_offsets_test)
   set_tests_properties(qwen3_embedding.ggf_offsets PROPERTIES
     LABELS "cpu;qwen3-embedding"
     SKIP_RETURN_CODE 77)
+endif()
+if(TARGET qwen3_embedding_weights_test)
+  add_test(NAME qwen3_embedding.weights COMMAND qwen3_embedding_weights_test)
+  set_tests_properties(qwen3_embedding.weights PROPERTIES
+    LABELS "cpu;qwen3-embedding")
 endif()
 if(TARGET qwen3_embedding_embedding_golden_test)
   add_test(NAME qwen3_embedding.embedding_golden COMMAND qwen3_embedding_embedding_golden_test)

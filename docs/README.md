@@ -56,4 +56,5 @@ gate, and [BENCHMARKS.md](BENCHMARKS.md) for the served timings.
 | Target | What it checks |
 | --- | --- |
 | `qwen3_embedding_probe_test` | Probe and resolve on synthetic model directories (CPU, CTest `qwen3_embedding.probe`) |
+| `qwen3_embedding_weights_test` | Weight selection on synthetic directories: mixed `model.safetensors` plus `.gguf` fails naming both files, GGUF-only reports the quantized format (CPU, CTest `qwen3_embedding.weights`) |
 | `qwen3_embedding_embedding_golden_test [--model DIR]` | GPU: tokenizer pieces-route ids exact and engine vectors at or above 0.9999 cosine on the four golden probes; CTest `qwen3_embedding.embedding_golden` (label `qwen3-embedding-gpu`) runs with the model directory in `GUFO_QWEN3_EMBEDDING_MODEL`, and skips without one |

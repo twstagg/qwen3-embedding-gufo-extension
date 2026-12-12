@@ -654,8 +654,9 @@ inline void Gemm(const uint16_t* w, const uint16_t* x, float* y, int tokens,
 // formula as gufo::quant::DequantizeQ8_0 and gufo::hip::DecodeQuantSub16's
 // Q8_0 branch (scale times int8 code, no offset). The scale d is an fp16
 // (GGML block_q8_0); decoding it as bf16 collapses every scale toward zero
-// and nulls the whole forward. The packed weights stay
-// resident; nothing is expanded to BF16.
+// and nulls the whole forward. The packed quantized weights stay
+// resident; no quantized weight is expanded to BF16 (F32 norms and F16
+// weights convert to BF16 at load; see Engine::Impl::LoadGguf).
 //
 // One thread owns exactly one 34-byte block per K stage: a stage covers 64 K
 // (2 blocks) per row and BM is 128 rows, so 256 blocks for 256 threads

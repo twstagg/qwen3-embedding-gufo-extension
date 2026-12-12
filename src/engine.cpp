@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "src/hip/kernels.hpp"
+#include "src/probe.hpp"
 #include "src/q8.hpp"
 
 namespace gufo::models::qwen3_embedding {
@@ -115,7 +116,8 @@ struct Engine::Impl {
         wdown;
     // Q8-packed GEMM weights (block_q8_0 rows, see src/q8.hpp), resident on
     // the device when the checkpoint is quantized. The bf16 buffers above
-    // stay empty in that mode; nothing is ever expanded to bf16.
+    // stay empty in that mode; no quantized weight is ever expanded to bf16
+    // (F32 norms and F16 weights convert to BF16 at load; see LoadGguf).
     DevBuf<std::uint8_t> q_wqkv, q_wo, q_wgu, q_wdown;
   };
   std::vector<LayerW> layers;
@@ -128,6 +130,10 @@ struct Engine::Impl {
   enum class WeightFormat { kBf16, kQ8 };
   WeightFormat wfmt_{WeightFormat::kBf16};
   bool embed_q8_{false};
+  // Full path to the loaded artifact (`dir/model.safetensors` or the single
+  // `.gguf` file), reported with the format below so precision is observable
+  // in the container log. The served model name stays `qwen3-embedding-0.6b`.
+  std::string weight_path_;
   // Packed row widths in bytes for K = hidden / QWidth / intermediate.
   std::size_t rb_h_{0}, rb_qw_{0}, rb_i_{0};
   DevBuf<float> inv_freq;
@@ -234,29 +240,16 @@ void Engine::Impl::UploadRowsQ8(DevBuf<std::uint8_t>& dst, std::size_t row0,
 }
 
 void Engine::Impl::LoadWeights(const std::string& dir) {
-  if (std::filesystem::exists(dir + "/model.safetensors")) {
+  WeightSelection sel;
+  std::string why;
+  if (!SelectWeightArtifact(dir, &sel, &why))
+    throw std::runtime_error(why);
+  if (sel.kind == WeightKind::kBf16) {
     LoadSafetensorsBf16(dir);
   } else {
-    std::error_code ec;
-    std::filesystem::directory_iterator it(dir, ec);
-    if (ec)
-      throw std::runtime_error("cannot list " + dir + ": " + ec.message());
-    std::vector<std::string> ggufs;
-    for (const auto& e : it) {
-      if (e.is_regular_file() && e.path().extension() == ".gguf")
-        ggufs.push_back(e.path().string());
-    }
-    if (ggufs.empty())
-      throw std::runtime_error("no weights in " + dir +
-                               " (want model.safetensors or one .gguf file)");
-    if (ggufs.size() > 1) {
-      std::string msg = "ambiguous weights in " + dir + ":";
-      for (const auto& g : ggufs)
-        msg += " " + g;
-      throw std::runtime_error(msg + " (keep one .gguf file)");
-    }
-    LoadGguf(ggufs[0]);
+    LoadGguf(sel.path);
   }
+  weight_path_ = sel.path;
   std::vector<float> inv(static_cast<std::size_t>(cfg.head_dim / 2));
   for (int i = 0; i < cfg.head_dim / 2; ++i) {
     inv[static_cast<std::size_t>(i)] = static_cast<float>(std::pow(
@@ -265,6 +258,18 @@ void Engine::Impl::LoadWeights(const std::string& dir) {
   inv_freq.Alloc(inv.size());
   QEM_HIP(
       hipMemcpy(inv_freq.p, inv.data(), inv.size() * 4, hipMemcpyHostToDevice));
+  // Load-time precision signal: the served model name stays
+  // `qwen3-embedding-0.6b` (precision is not part of the consumer contract),
+  // so the container log records which weights are resident. Format is the
+  // linear residency (`bf16` or `q8_0`), path is the selected artifact, and
+  // device_bytes is the loader-accounted device byte total.
+  const char* fmt =
+      wfmt_ == WeightFormat::kQ8 ? "q8_0" : "bf16";
+  const char* emb = embed_q8_ ? "q8_0" : "bf16";
+  std::fprintf(stderr,
+               "qwen3_embedding weights: format=%s embed=%s path=%s "
+               "device_bytes=%zu\n",
+               fmt, emb, weight_path_.c_str(), device_bytes);
 }
 
 // The official BF16 checkpoint (model.safetensors): every weight dense BF16.
@@ -1051,6 +1056,15 @@ void Engine::ResetProfile() {
 }
 std::size_t Engine::DeviceBytes() const {
   return impl_->device_bytes;
+}
+std::string Engine::WeightPath() const {
+  return impl_->weight_path_;
+}
+std::string Engine::WeightFormatName() const {
+  return impl_->wfmt_ == Impl::WeightFormat::kQ8 ? "q8_0" : "bf16";
+}
+std::string Engine::EmbeddingFormatName() const {
+  return impl_->embed_q8_ ? "q8_0" : "bf16";
 }
 
 }  // namespace gufo::models::qwen3_embedding

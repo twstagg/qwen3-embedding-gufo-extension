@@ -49,12 +49,15 @@ registry depend on: a name, a version, at least one target and provider, and
 golden cases whose embeddings are all 1024 wide. It needs no GPU.
 
 `checks.extension-probe` compiles the extension's host code against the pinned
-Gufo and runs the probe test. It configures Gufo's cpu-test shape
+Gufo and runs the host tests. It configures Gufo's cpu-test shape
 (`BUILD_TESTING=ON`, `ENGINE_ENABLE_HIP=OFF`) with this extension selected via
-`GUFO_EXTENSION_DIRS`, builds only `qwen3_embedding_probe_test`, and runs it
+`GUFO_EXTENSION_DIRS`, builds `qwen3_embedding_probe_test`,
+`qwen3_embedding_q8_test`, `qwen3_embedding_gguf_offsets_test` and
+`qwen3_embedding_weights_test`, and runs them
 through CTest. A Gufo update that breaks the host code fails here, which the
 manifest check cannot catch. The HIP golden test needs a GPU and stays out;
-only the probe test runs here.
+only the host tests run here (the offsets test skips without the 639 MB
+official artifact).
 
 The numerical golden gate is a different matter. It compares this extension's
 vectors against a float32 reference on a fixed set of inputs, and it needs both

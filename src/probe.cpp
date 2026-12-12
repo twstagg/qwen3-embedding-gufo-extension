@@ -166,4 +166,58 @@ bool ResolveQwen3Embedding(std::string_view model_root,
   return true;
 }
 
+std::string WeightKindName(WeightKind kind) {
+  return kind == WeightKind::kGguf ? "gguf" : "bf16";
+}
+
+bool SelectWeightArtifact(const std::string& dir, WeightSelection* out,
+                          std::string* error) {
+  auto fail = [&](const std::string& m) {
+    if (error != nullptr)
+      *error = m;
+    return false;
+  };
+  const std::string st_path = dir + "/model.safetensors";
+  const bool has_st = fs::exists(st_path);
+  std::error_code ec;
+  fs::directory_iterator it(dir, ec);
+  if (ec)
+    return fail("cannot list " + dir + ": " + ec.message());
+  std::vector<std::string> ggufs;
+  for (const auto& e : it) {
+    if (e.is_regular_file() && e.path().extension() == ".gguf")
+      ggufs.push_back(e.path().string());
+  }
+  if (has_st && !ggufs.empty()) {
+    std::string msg = "ambiguous weights in " + dir + ": " + st_path +
+                      " and";
+    for (const auto& g : ggufs)
+      msg += " " + g;
+    return fail(msg +
+                " (remove model.safetensors to serve the GGUF, or remove "
+                "the .gguf file(s) to serve BF16; keep one format)");
+  }
+  if (has_st) {
+    if (out != nullptr) {
+      out->kind = WeightKind::kBf16;
+      out->path = st_path;
+    }
+    return true;
+  }
+  if (ggufs.empty())
+    return fail("no weights in " + dir +
+                " (want model.safetensors or one .gguf file)");
+  if (ggufs.size() > 1) {
+    std::string msg = "ambiguous weights in " + dir + ":";
+    for (const auto& g : ggufs)
+      msg += " " + g;
+    return fail(msg + " (keep one .gguf file)");
+  }
+  if (out != nullptr) {
+    out->kind = WeightKind::kGguf;
+    out->path = ggufs[0];
+  }
+  return true;
+}
+
 }  // namespace gufo::models::qwen3_embedding

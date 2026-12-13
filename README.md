@@ -1,4 +1,4 @@
-# Qwen3-Embedding Gufo extension
+# Qwen3-Embedding 0.6B, gufo extension
 
 A Gufo source extension serving `Qwen/Qwen3-Embedding-0.6B` through
 `POST /v1/embeddings`: probe, config, last-token-pooling HIP engine, runner,

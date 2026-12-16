@@ -20,8 +20,10 @@ proposed in
 Pin the exact revision in `flake.lock` and record it in the release history
 below when publishing. The extension needs no other engine change.
 
-API floor: `>= 0.3.0` (uses the `gufo_ext_runtime`/`gufo_ext_hip` contracts
-and the public `gufo::qwen_family` tokenizer library).
+API floor: `>= 0.3.93` (uses the `gufo_ext_runtime`/`gufo_ext_hip` contracts
+and the public `gufo::qwen_family` tokenizer library; 0.3.93 is the first host
+API revision carrying the GGUF `qwen2` pre-tokenizer mapping from
+gufo-org/gufo#1970, commit `12dbb0d9`).
 
 ## Platforms
 
@@ -76,6 +78,16 @@ a skip is not a pass. See [docs/QUALITY.md](docs/QUALITY.md#not-covered).
 
 ## Release history
 
+- `0.2.1`: fix the query prompt on GGUF-only installs. A GGUF install set
+  ships only its single `.gguf` file and no `config_sentence_transformers.json`;
+  the fallback now returns the released checkpoint's exact `query` template,
+  `Instruct: Given a web search query, retrieve relevant passages that answer
+  the query\nQuery:`, matching the BF16 path. Version 0.2.0 used the bare
+  instruction text without the `Instruct:` prefix or `\nQuery:` suffix, so
+  Q8_0 and F16 query embeddings differed silently from BF16. Raises the API
+  floor to `>= 0.3.93`, the first host revision carrying gufo-org/gufo#1970
+  (commit `12dbb0d9`); `flake.lock` pins Gufo `adb90a36`. Host checks and the
+  host build pass; GPU numerical measurements were not rerun for this release.
 - `0.2.0`: single-file GGUF ids with tokenizer from GGUF metadata. `qwen3-embedding-0.6b-q8_0` installs only `Qwen3-Embedding-0.6B-Q8_0.gguf` (639150592 bytes) and new `qwen3-embedding-0.6b-f16` installs only `Qwen3-Embedding-0.6B-f16.gguf` (1197629632 bytes); the loader reads shape and tokenizer from the GGUF, relying on the engine's `QwenTokenizer::CreateFromGguf` with the `qwen2` mapping from gufo-org/gufo#1970. Mixed `model.safetensors` plus `.gguf` still fails naming both files, and the loader logs format, path and device bytes. Serving page lists artifact size and file count only; unreproduced 21 versus 22 token and 0.9916 cosine claims removed after CPU check showed 22 versus 22 identical ids.
 - `0.1.0`: initial revision. Built against `9594b1cc`, recorded in `flake.nix`,
   which predates gufo-org/gufo#1777, so it is released against an engine that

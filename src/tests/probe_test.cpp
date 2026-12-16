@@ -1,11 +1,13 @@
 // CPU test: the probe claims the embedding checkpoint and nothing else.
 #include "src/probe.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <vector>
 
 using namespace gufo::models::qwen3_embedding;
 
@@ -30,6 +32,10 @@ const char* kConfig =
 const char* kPooling =
     R"({"word_embedding_dimension":1024,"pooling_mode_lasttoken":true})";
 
+const char* kCheckpointQueryPrompt =
+    "Instruct: Given a web search query, retrieve relevant passages that "
+    "answer the query\nQuery:";
+
 fs::path Make(const fs::path& base, const std::string& name,
               const std::string& config, bool weights, bool pooling,
               const std::string& reranker_template = "") {
@@ -43,7 +49,7 @@ fs::path Make(const fs::path& base, const std::string& name,
     fs::create_directories(d / "1_Pooling");
     Write(d / "1_Pooling/config.json", kPooling);
     Write(d / "config_sentence_transformers.json",
-          R"({"prompts":{"query":"Instruct: x\nQuery:"}})");
+          R"({"prompts":{"query":"Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:"}})");
   }
   if (!reranker_template.empty())
     Write(d / "chat_template.jinja", reranker_template);
@@ -56,6 +62,68 @@ fs::path MakeGguf(const fs::path& base, const std::string& name,
                   const std::string& config, bool pooling) {
   const fs::path d = Make(base, name, config, false, pooling);
   Write(d / "Qwen3-Embedding-0.6B-Q8_0.gguf", "x");
+  return d;
+}
+
+void PutU32(std::vector<std::uint8_t>& out, std::uint32_t value) {
+  for (int i = 0; i < 4; ++i)
+    out.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
+}
+
+void PutU64(std::vector<std::uint8_t>& out, std::uint64_t value) {
+  for (int i = 0; i < 8; ++i)
+    out.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
+}
+
+void PutStr(std::vector<std::uint8_t>& out, const std::string& value) {
+  PutU64(out, value.size());
+  out.insert(out.end(), value.begin(), value.end());
+}
+
+// Minimal single-file GGUF install set: metadata only, no tensors. Carries the
+// shape, identity and tokenizer metadata the probe and resolve read, and no
+// config.json or config_sentence_transformers.json.
+std::vector<std::uint8_t> SyntheticGgufMetadata() {
+  std::vector<std::uint8_t> out{'G', 'G', 'U', 'F'};
+  PutU32(out, 3);               // version
+  PutU64(out, 0);               // tensor count
+  PutU64(out, 11);              // metadata count
+  auto u32 = [&](const char* key, std::uint32_t value) {
+    PutStr(out, key);
+    PutU32(out, 4);
+    PutU32(out, value);
+  };
+  auto str = [&](const char* key, const std::string& value) {
+    PutStr(out, key);
+    PutU32(out, 8);
+    PutStr(out, value);
+  };
+  str("general.architecture", "qwen3");
+  str("general.basename", "Qwen3-Embedding-0.6B");
+  u32("qwen3.block_count", 28);
+  u32("qwen3.embedding_length", 1024);
+  u32("qwen3.attention.head_count", 16);
+  u32("qwen3.attention.head_count_kv", 8);
+  u32("qwen3.attention.key_length", 128);
+  u32("qwen3.feed_forward_length", 3072);
+  PutStr(out, "tokenizer.ggml.tokens");
+  PutU32(out, 9);               // array
+  PutU32(out, 8);               // string elements
+  PutU64(out, 151669);
+  const std::string token = "x";
+  for (std::uint64_t i = 0; i < 151669; ++i)
+    PutStr(out, token);
+  str("tokenizer.ggml.pre", "qwen2");
+  u32("qwen3.pooling_type", 3);
+  return out;
+}
+
+fs::path MakeGgufOnly(const fs::path& base, const std::string& name) {
+  const fs::path d = base / name;
+  fs::create_directories(d);
+  const auto bytes = SyntheticGgufMetadata();
+  Write(d / "Qwen3-Embedding-0.6B-Q8_0.gguf",
+        std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
   return d;
 }
 
@@ -73,6 +141,8 @@ int main() {
   Expect(ResolveQwen3Embedding(good.string(), &prompts, &err),
          "embedding artifacts resolve");
   Expect(prompts.count("query") == 1, "query prompt resolves");
+  Expect(prompts["query"] == kCheckpointQueryPrompt,
+         "BF16 query prompt matches the checkpoint template verbatim");
 
   Expect(!ProbeQwen3Embedding(
              Make(base, "plain-qwen3", kConfig, true, false).string()),
@@ -94,6 +164,17 @@ int main() {
          "the GGUF artifact with pooling markers is claimed");
   Expect(ResolveQwen3Embedding(gguf.string(), &prompts, &err),
          "GGUF artifacts resolve with the shared tokenizer");
+  const auto gguf_only = MakeGgufOnly(base, "model-q8-only");
+  Expect(ProbeQwen3Embedding(gguf_only.string()),
+         "the GGUF-only install set is claimed");
+  std::map<std::string, std::string> gguf_prompts;
+  std::string gguf_err;
+  Expect(ResolveQwen3Embedding(gguf_only.string(), &gguf_prompts, &gguf_err),
+         "the GGUF-only install set resolves without "
+         "config_sentence_transformers.json");
+  Expect(gguf_prompts.count("query") == 1 &&
+             gguf_prompts["query"] == kCheckpointQueryPrompt,
+         "GGUF-only query prompt matches the checkpoint template verbatim");
   Expect(!ProbeQwen3Embedding(
              MakeGguf(base, "plain-qwen3-gguf", kConfig, false).string()),
          "a GGUF directory without pooling markers is not claimed");

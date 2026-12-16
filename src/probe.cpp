@@ -236,11 +236,15 @@ bool ResolveQwen3Embedding(std::string_view model_root,
                       e.what());
         }
       }
+      // Taken verbatim from the released checkpoint's
+      // config_sentence_transformers.json ("prompts.query"). GGUF install
+      // sets ship only the .gguf file, so this fallback must match the BF16
+      // path exactly or the same model embeds queries differently by format.
       if (prompts->find("query") == prompts->end())
         prompts->emplace(
             "query",
-            "Given a web search query, retrieve relevant passages that "
-            "answer the query");
+            "Instruct: Given a web search query, retrieve relevant passages "
+            "that answer the query\nQuery:");
     }
     return true;
   }

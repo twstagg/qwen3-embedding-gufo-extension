@@ -76,7 +76,7 @@ The model was trained with an instruction on the query. Send the raw query and s
 | --- | --- | ---: |
 | Retrieval | `{text}` with `prompt_name: query` | `{text}` |
 
-The checkpoint stores the query template as `query` in `config_sentence_transformers.json` with cosine similarity. Do not pre-concatenate the instruction into the input string: the runner encodes the prompt prefix and the input as separate pieces, and a pre-concatenated single string merges one BPE pair on some queries and degrades their vectors (see [the caller convention](QUALITY.md#caller-convention)).
+The checkpoint stores the query template as `query` in `config_sentence_transformers.json` with cosine similarity. GGUF install sets contain only the `.gguf` file; the extension uses the same template as its fallback, so all three install sets present queries identically. Do not pre-concatenate the instruction into the input string: the runner encodes the prompt prefix and the input as separate pieces, and a pre-concatenated single string merges one BPE pair on some queries and degrades their vectors (see [the caller convention](QUALITY.md#caller-convention)).
 
 ## Clients
 

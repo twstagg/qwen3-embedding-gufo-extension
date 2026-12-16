@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "name": "qwen3_embedding",
-  "version": "0.2.0",
-  "api_version": ">= 0.3.0",
+  "version": "0.2.1",
+  "api_version": ">= 0.3.93",
   "entry": "qwen3_embedding_register",
   "registration_target": "gufo_qwen3_embedding",
   "depends": [],
